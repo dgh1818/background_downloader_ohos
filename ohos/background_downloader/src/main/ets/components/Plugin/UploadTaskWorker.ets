@@ -39,7 +39,7 @@ class UploadTaskWorker extends TaskWorker {
   private lastUploadResponse?: http.HttpResponse;
 
   constructor(
-    applicationContext: common.UIAbilityContext,
+    applicationContext: common.ApplicationContext,
     workerParams: collections.Map<string, string | number | boolean | ResumeData | undefined>
   ) {
     super(applicationContext, workerParams);
@@ -382,7 +382,7 @@ workerPort.onmessage = async (event: MessageEvents) => {
 
   let command = workercommand.command;
   console.error(UploadTaskWorker.UploadTaskWorkerTag, `UploadTaskWorker: received message with command=${command}`);
-  let sendableUIContext = workercommand.sendableUIContext;
+  let sendableAppContext = workercommand.sendableAppContext;
   let taskWorkerData = workercommand.taskWorkerData;
   let workerShareableData = workercommand.workerShareableData;
   if (!workerShareableData) {
@@ -390,14 +390,14 @@ workerPort.onmessage = async (event: MessageEvents) => {
   }
   TaskWorker.workerShareableData = workerShareableData;
 
-  let uiContext = sendableContextManager.convertToUIAbilityContext(sendableUIContext);
-  if (!uiContext) {
-    console.error(UploadTaskWorker.UploadTaskWorkerTag, 'UploadTaskWorker requires a valid UI context');
+  const appContext = sendableContextManager.convertToApplicationContext(sendableAppContext);
+  if (!appContext) {
+    console.error(UploadTaskWorker.UploadTaskWorkerTag, 'UploadTaskWorker requires a valid application context');
     return;
   }
   switch (command) {
     case 'startWork': {
-      let worker = new UploadTaskWorker(uiContext, taskWorkerData);
+      let worker = new UploadTaskWorker(appContext, taskWorkerData);
       let taskJson = taskWorkerData.get(TaskWorkerKey.keyTask) as string | undefined;
       if (!taskJson) {
         console.error(UploadTaskWorker.UploadTaskWorkerTag, 'UploadTaskWorker requires a task payload');
@@ -420,7 +420,7 @@ workerPort.onmessage = async (event: MessageEvents) => {
       worker.requiredStartByte = requiredStartByte ?? 0;
       worker.eTag = resumeETag;
       const prefOptions: preferences.Options = { name: 'DEFAULT' };
-      worker.prefs = preferences.getPreferencesSync(uiContext, prefOptions);
+      worker.prefs = preferences.getPreferencesSync(appContext, prefOptions);
 
       workerPort.postMessage({
         command: 'statusUpdate',

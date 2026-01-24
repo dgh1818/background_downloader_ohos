@@ -73,7 +73,7 @@ export class Callbacks {
    * @param context The [Context] required for accessing resources and the UI thread.
    * @return The [MethodChannel] instance, or `null` if initialization fails.
    */
-  private static async getMethodChannel(context: common.UIAbilityContext): Promise<MethodChannel | undefined> {
+  private static async getMethodChannel(context: common.ApplicationContext): Promise<MethodChannel | undefined> {
     const result = await Callbacks.methodChannelMutex.lockAsync<MethodChannel | undefined>(async () => {
       if (Callbacks.callbackMethodChannel == undefined) {
         let methodChannelCompleter = createDeferred<MethodChannel | undefined>();
@@ -125,7 +125,7 @@ export class Callbacks {
     return result;
   }
 
-  private static async invokeCallback(context: common.UIAbilityContext,
+  private static async invokeCallback(context: common.ApplicationContext,
     methodName: string,
     task?: Task,
     statusUpdate?: TaskStatusUpdate,
@@ -158,7 +158,7 @@ export class Callbacks {
   /**
    * Invoke the onTaskFinishedCallback
    */
-  public static async invokeOnTaskFinishedCallback(context: common.UIAbilityContext, statusUpdate: TaskStatusUpdate) {
+  public static async invokeOnTaskFinishedCallback(context: common.ApplicationContext, statusUpdate: TaskStatusUpdate) {
     try {
       Callbacks.invokeCallback(
         context,
@@ -248,7 +248,7 @@ return callbackMethodChannel
 
     /*
   private async invokeCallback(
-  context: common.UIAbilityContext,
+  context: common.ApplicationContext,
   methodName: string,
   task?: Task,
   statusUpdate?: TaskStatusUpdate
@@ -288,7 +288,7 @@ if (methodName == "beforeTaskStartCallback") Json.decodeFromString<TaskStatusUpd
    */
 
     /*
-   static async invokeOnTaskFinishedCallback(context: common.UIAbilityContext, statusUpdate: TaskStatusUpdate) {
+   static async invokeOnTaskFinishedCallback(context: common.ApplicationContext, statusUpdate: TaskStatusUpdate) {
     try {
       invokeCallback(
         context,

@@ -132,7 +132,7 @@ class UpdateNotificationWorker extends TaskWorker {
     }
   }
 
-  constructor(applicationContext: common.UIAbilityContext, workerParams?: collections.Map<string, string | number>) {
+  constructor(applicationContext?: common.ApplicationContext, workerParams?: collections.Map<string, string | number>) {
     super(applicationContext, workerParams);
   }
 }
@@ -154,18 +154,16 @@ workerPort.onmessage = async (event: MessageEvents) => {
     workerPort.postMessage({ messageId });
   };
 
-  const sendableCtx = message.uiContext;
-  const uiContext =
-    sendableCtx !== undefined
-      ? sendableContextManager.convertToUIAbilityContext(sendableCtx)
+  const sendableAppContext = message.sendableAppContext;
+  const appContext =
+    sendableAppContext !== undefined
+      ? sendableContextManager.convertToApplicationContext(sendableAppContext)
       : undefined;
-  if (uiContext === undefined) {
-    console.error(BDPlugin.TAG, 'UpdateNotificationWorker requires a UIAbilityContext to run');
-    sendAck();
-    return;
+  if (appContext === undefined) {
+    console.warn(BDPlugin.TAG, 'UpdateNotificationWorker running without ApplicationContext');
   }
 
-  const workerInstance = new UpdateNotificationWorker(uiContext);
+  const workerInstance = new UpdateNotificationWorker(appContext);
   const parsedTask = JSON.parse(message.taskJson) as Task;
   workerInstance.task = Task.fromPlain(parsedTask as Task);
   workerInstance.notificationConfigJsonString = message.notificationConfigJson;

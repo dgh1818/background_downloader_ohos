@@ -82,7 +82,7 @@ export interface UpdateNotificationWorkerMessage {
   taskJson: string;
   notificationConfigJson?: string;
   taskStatusOrdinal?: number;
-  uiContext?: sendableContextManager.SendableContext;
+  sendableAppContext?: sendableContextManager.SendableContext;
   progress?: number;
   messageId?: number;
 }
@@ -98,7 +98,7 @@ export class UpdateNotificationSendableMessage implements UpdateNotificationWork
     taskJson: string,
     notificationConfigJson?: string,
     taskStatusOrdinal?: number,
-    uiContext?: sendableContextManager.SendableContext,
+    sendableAppContext?: sendableContextManager.SendableContext,
     progress?: number,
     messageId?: number
   ) {
@@ -106,7 +106,7 @@ export class UpdateNotificationSendableMessage implements UpdateNotificationWork
     this.taskJson = taskJson;
     this.notificationConfigJson = notificationConfigJson;
     this.taskStatusOrdinal = taskStatusOrdinal;
-    this.uiContext = uiContext;
+    this.sendableAppContext = sendableAppContext;
     this.progress = progress;
     this.messageId = messageId;
   }
@@ -115,7 +115,7 @@ export class UpdateNotificationSendableMessage implements UpdateNotificationWork
   public taskJson: string;
   public notificationConfigJson?: string;
   public taskStatusOrdinal?: number;
-  public uiContext?: sendableContextManager.SendableContext;
+  public sendableAppContext?: sendableContextManager.SendableContext;
   public progress?: number;
   public messageId?: number;
 }
@@ -137,17 +137,15 @@ export class NotificationService {
     const groupNotificationId = notificationConfig.groupNotificationId;
     //if (groupNotificationId.length !== 0) {
       //const serializedTask = new SendableTask(item.task);
-      NotificationService.createUpdateNotificationWorker(
-        BDPlugin.uiContext!,
-        TaskWorker.taskToJsonString(item.task),
-        notificationConfigJsonString,
-        success ? TaskStatus.enqueued : TaskStatus.failed
-      );
+    NotificationService.createUpdateNotificationWorker(
+      TaskWorker.taskToJsonString(item.task),
+      notificationConfigJsonString,
+      success ? TaskStatus.enqueued : TaskStatus.failed
+    );
     //}
   }
 
   static createUpdateNotificationWorker(
-    context: common.UIAbilityContext,
     taskJson: string,
     notificationConfigJson?: string,
     taskStatusOrdinal?: number,
@@ -159,7 +157,7 @@ export class NotificationService {
       taskJson,
       notificationConfigJson,
       taskStatusOrdinal,
-      BDPlugin.sendableUIContext,
+      BDPlugin.sendableAppContext,
       progress,
       messageId
     );

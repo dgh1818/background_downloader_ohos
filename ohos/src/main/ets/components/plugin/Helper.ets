@@ -120,7 +120,7 @@ export function getContentLength(responseHeaders: Map<string, string>, task: Tas
  * space is greater than that setting
  * Returns true otherwise
  */
-export function insufficientSpace(applicationContext: common.UIAbilityContext, contentLength: number): boolean {
+export function insufficientSpace(applicationContext: common.ApplicationContext, contentLength: number): boolean {
   if (contentLength <= 0) {
     return false;
   }
@@ -146,7 +146,7 @@ export function insufficientSpace(applicationContext: common.UIAbilityContext, c
   return available - (remainingBytes + contentLength) < (checkValue << 20);
 }
 
-export function baseDirPath(context: common.UIAbilityContext, baseDirectory: BaseDirectory): string | undefined {
+export function baseDirPath(context: common.ApplicationContext, baseDirectory: BaseDirectory): string | undefined {
   const prefOptions: preferences.Options = { name: "DEFAULT" };
   const prefs = preferences.getPreferencesSync(context, prefOptions);
   const useExternalStorage = prefs.getSync(BDPlugin.keyConfigUseExternalStorage, -1) as number == 0;
@@ -185,7 +185,7 @@ export function baseDirPath(context: common.UIAbilityContext, baseDirectory: Bas
 const TAG = "FileUtils";
 
 export class FileUtils {
-  static async getPathFromUri(context: common.UIAbilityContext | null, uri: string,
+  static async getPathFromUri(context: common.ApplicationContext | null, uri: string,
     defExtension?: string): Promise<string | undefined> {
     console.info(TAG, "getPathFromUri : " + uri);
     const uuid = util.generateRandomUUID();

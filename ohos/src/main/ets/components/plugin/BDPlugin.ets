@@ -1,4 +1,4 @@
-import {
+﻿import {
   FlutterPlugin,
   FlutterPluginBinding,
   MethodCall,
@@ -92,7 +92,7 @@ export class WorkerShareableData {
 export class WorkerCommand {
   constructor(
     command: string,
-    sendableUIContext: sendableContextManager.SendableContext,
+    sendableAppContext: sendableContextManager.SendableContext,
     taskWorkerData: collections.Map<string, number | string | boolean | undefined | ResumeData>,
     workerShareableData: WorkerShareableData,
     // requireWifi?: boolean | undefined,
@@ -100,7 +100,7 @@ export class WorkerCommand {
     // triggerMaxDelay?: number | undefined,
   ) {
     this.command = command;
-    this.sendableUIContext = sendableUIContext;
+    this.sendableAppContext = sendableAppContext;
     this.taskWorkerData = taskWorkerData;
     this.workerShareableData = workerShareableData;
 
@@ -110,7 +110,7 @@ export class WorkerCommand {
   }
 
   public command: string;
-  public sendableUIContext: sendableContextManager.SendableContext;
+  public sendableAppContext: sendableContextManager.SendableContext;
   public taskWorkerData: collections.Map<string, number | string | boolean | undefined | ResumeData>
   public workerShareableData: WorkerShareableData;
 }
@@ -161,7 +161,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
   public workCommand?:WorkerCommand;
 
   static async doEnqueue(
-    context: common.UIAbilityContext,
+    context: common.ApplicationContext,
     task: Task,
     notificationConfigJsonString?: string,
     resumeData?: ResumeData,
@@ -217,7 +217,6 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     //   networkType: networkCondition,
     //   parameters:parameters,
     // };
-
     const taskWorker: worker.ThreadWorker = new worker.ThreadWorker(workerPath);
     BDPlugin.runningWorkers.set(task.taskId, taskWorker);
 
@@ -243,7 +242,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
 
       try {
         const options: preferences.Options = { name: "DEFAULT" };
-        const prefs = preferences.getPreferencesSync(BDPlugin.uiContext!, options);
+        const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext!, options);
         switch (command) {
           case "progressUpdate": {
             const taskJson = data["taskJson"] as string;
@@ -273,12 +272,15 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
               taskFromMsg,
               status,
               prefs,
-              BDPlugin.uiContext,
+              BDPlugin.applicationContext,
               exception,
               responseBody,
               undefined,
               responseStatusCode
             );
+            if (BDPlugin.shouldTerminateWorker(status)) {
+              BDPlugin.terminateWorkerForTask(taskFromMsg.taskId);
+            }
             break;
           }
           case "reEnqueue": {
@@ -299,9 +301,9 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
                 eTag: resumeDataObj.eTag
               });
             }
-            if (BDPlugin.uiContext !== undefined) {
+            if (BDPlugin.applicationContext !== undefined) {
               await BDPlugin.doEnqueue(
-                BDPlugin.uiContext,
+                BDPlugin.applicationContext,
                 taskFromMsg,
                 notificationConfigJsonString,
                 resumeData,
@@ -318,9 +320,8 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
         console.error(BDPlugin.TAG, `Error handling worker message ${command}: ${e}`);
       }
     };
-
     if (context == undefined) {
-      console.error("BDPlugin.sendableUIContext is false")
+      console.error("BDPlugin.sendableAppContext is false")
       return false;
     }
     //let requireWifi = BDPlugin.requireWifi.valueOf() == 1 ? true:false;
@@ -335,7 +336,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     taskWorkerData.set(TaskWorkerKey.keyETag, resumeData?.eTag);
 
     //let sendableObject:SendableObject = new SendableObject("startWork",sendableContext,taskWorkerData)
-    let workCommand = new WorkerCommand("startWork",BDPlugin.sendableUIContext!,taskWorkerData,BDPlugin.workerShareableData)
+    let workCommand = new WorkerCommand("startWork", BDPlugin.sendableAppContext!, taskWorkerData, BDPlugin.workerShareableData)
 
     taskWorker.postMessageWithSharedSendable(workCommand);
 
@@ -344,13 +345,13 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
 
     try {
       const options: preferences.Options = { name: "DEFAULT" };
-      const prefs = preferences.getPreferencesSync(BDPlugin.uiContext, options);
+      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext, options);
       if (BDPlugin.holdingQueue?.enqueuedTaskIds?.includes(task.taskId) !== true) {
         await TaskWorker.processStatusUpdate(
           task,
           TaskStatus.enqueued,
           prefs,
-          BDPlugin.uiContext,
+          BDPlugin.applicationContext,
           undefined,
           undefined,
           undefined,
@@ -371,7 +372,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
 
     BDPlugin.prefsLock.lockAsync(() => {
       const options: preferences.Options = { name: "DEFAULT" };
-      const prefs = preferences.getPreferencesSync(BDPlugin.uiContext, options);
+      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext, options);
       console.error(BDPlugin.TAG, `Storing task with id ${task.taskId} to prefs`);
       const tasksMap = getTaskMap(prefs);
       console.error(BDPlugin.TAG, `Loaded tasks map with ${tasksMap.size} entries`);
@@ -389,8 +390,8 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     return true;
   }
 
-  public static uiContext?: common.UIAbilityContext;
-  public static sendableUIContext?: sendableContextManager.SendableContext;
+  public static applicationContext?: common.ApplicationContext;
+  public static sendableAppContext?: sendableContextManager.SendableContext;
   private prefs?: dataPreferences.Preferences;
   private channel?: MethodChannel
   static backgroundChannel?: MethodChannel
@@ -486,12 +487,13 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
   onAttachedToAbility(binding: AbilityPluginBinding) {
     console.error("enter onAttachedToAbility");
     //handleIntent(binding.activity.intent)
-    BDPlugin.uiContext = binding.getAbility().context;
-    BDPlugin.sendableUIContext = sendableContextManager.convertFromContext(BDPlugin.uiContext!);
+    const abilityContext = binding.getAbility().context;
+    BDPlugin.applicationContext = abilityContext.getApplicationContext();
+    BDPlugin.sendableAppContext = sendableContextManager.convertFromContext(BDPlugin.applicationContext!);
     console.error("successful onAttachedToAbility");
 
     let options: preferences.Options = { name: 'DEFAULT' };
-    let prefs = preferences.getPreferencesSync(BDPlugin.uiContext, options);
+    let prefs = preferences.getPreferencesSync(BDPlugin.applicationContext, options);
     BDPlugin.requireWifi = (prefs.getSync('keyRequireWiFi', 0) as RequireWiFi) ?? (0 as RequireWiFi);
     console.error("attach to engine successfully");
 
@@ -522,7 +524,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
    */
   private updateSharedPreferences(key: string, value?: number) {
     let options: preferences.Options = { name: 'DEFAULT' };
-    let prefs = preferences.getPreferencesSync(BDPlugin.uiContext, options);
+    let prefs = preferences.getPreferencesSync(BDPlugin.applicationContext, options);
     if (value != undefined) {
       prefs.putSync(key, value)
     } else {
@@ -589,7 +591,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
       });
       // emit canceled status for matching tasks from persistent storage
       const options: preferences.Options = { name: 'DEFAULT' };
-      const prefs = preferences.getPreferencesSync(BDPlugin.uiContext!, options);
+      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext!, options);
       console.error(BDPlugin.TAG, `Obtained prefs for cancelTasksWithIds`);
       let tasksMap: Map<string, Task>;
       try {
@@ -609,7 +611,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
             task,
             TaskStatus.canceled,
             prefs,
-            BDPlugin.uiContext,
+            BDPlugin.applicationContext,
             undefined,
             undefined,
             undefined,
@@ -636,7 +638,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     let counter = 0;
     try {
       const options: preferences.Options = { name: 'DEFAULT' };
-      const prefs = preferences.getPreferencesSync(BDPlugin.uiContext!, options);
+      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext!, options);
       const tasksMap = getTaskMap(prefs);
 
       // remove queued tasks in holdingQueue
@@ -674,7 +676,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
             task,
             TaskStatus.canceled,
             prefs,
-            BDPlugin.uiContext,
+            BDPlugin.applicationContext,
             undefined,
             undefined,
             undefined,
@@ -725,6 +727,26 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     }
   }
 
+  private static shouldTerminateWorker(status: TaskStatus): boolean {
+    return status === TaskStatus.complete ||
+      status === TaskStatus.failed ||
+      status === TaskStatus.notFound ||
+      status === TaskStatus.canceled ||
+      status === TaskStatus.paused;
+  }
+
+  private static terminateWorkerForTask(taskId: string): void {
+    const worker = BDPlugin.runningWorkers.get(taskId);
+    if (!worker) {
+      return;
+    }
+    try {
+      worker.terminate();
+    } catch (_) {
+    }
+    BDPlugin.runningWorkers.delete(taskId);
+  }
+
   private static cleanupTempFileForTask(taskId: string) {
     const paths = BDPlugin.workerShareableData.tempFilePathByTaskId;
     const tempPath = paths.get(taskId);
@@ -743,7 +765,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
    * Enqueue a WorkManager task based on the provided parameters
    */
   //   private doEnqueue(
-  //   context: common.UIAbilityContext,
+  //   context: common.ApplicationContext,
   //   task: Task,
   //   notificationConfigJsonString: String,
   //   resumeData: ResumeData?,
@@ -855,8 +877,8 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
 
     BDPlugin.latestPluginInstance = this;
 
-    if (!BDPlugin.sendableUIContext) {
-      console.error("sendableUIContext is error");
+    if (!BDPlugin.sendableAppContext) {
+      console.error("sendableAppContext is error");
       return
     }
     try {
@@ -889,7 +911,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     //   taskListJsonString,
     //   notificationConfigListJsonString,
     //   BDPlugin.holdingQueue,
-    //   BDPlugin.sendableUIContext
+    //   BDPlugin.sendableAppContext
     // );
     // taskpool.execute(task)
     //   .then((results: object) => {
@@ -910,7 +932,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     const tasksAsJson: Array<string> = [];
     try {
       const options: preferences.Options = { name: 'DEFAULT' };
-      const prefs = preferences.getPreferencesSync(BDPlugin.uiContext!, options);
+      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext!, options);
       const tasksMap = getTaskMap(prefs);
       // include enqueued (holdingQueue) tasks
       if (BDPlugin.holdingQueue) {

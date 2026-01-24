@@ -11,7 +11,7 @@ export async function methodEnqueueAll_task(
 ): Promise<Array<boolean>> {
   console.error(BDPlugin.TAG + " enter methodEnqueueAll_task");
 
-  let uiContext = BDPlugin.uiContext;
+  let applicationContext = BDPlugin.applicationContext;
   const results: boolean[] = [];
 
   // parse tasks
@@ -34,7 +34,7 @@ export async function methodEnqueueAll_task(
 
 
   for (const entry of entries) {
-    if (!uiContext) {
+    if (!applicationContext) {
       results.push(false);
       continue;
     }
@@ -54,7 +54,7 @@ export async function methodEnqueueAll_task(
     try {
       if (BDPlugin.holdingQueue == undefined) {
         success = await BDPlugin.doEnqueue(
-          uiContext,
+          applicationContext,
           task,
           notificationConfigJsonString,
           undefined,
@@ -77,7 +77,7 @@ export async function methodEnqueueAll_task(
 
         await BDPlugin.holdingQueue.add(
           new EnqueueItem(
-            uiContext,
+            applicationContext,
             task,
             notificationConfigJsonString,
             undefined,
@@ -85,8 +85,8 @@ export async function methodEnqueueAll_task(
         );
 
         const options: preferences.Options = { name: 'DEFAULT' };
-        const pref_current = preferences.getPreferencesSync(uiContext, options);
-        await TaskWorker.processStatusUpdate(task, TaskStatus.enqueued, pref_current, uiContext);
+        const pref_current = preferences.getPreferencesSync(applicationContext, options);
+        await TaskWorker.processStatusUpdate(task, TaskStatus.enqueued, pref_current, applicationContext);
         success = true;
       }
     } catch (e) {

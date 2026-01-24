@@ -213,7 +213,6 @@ export class TaskWorker {
         // notificationConfig is already set on the active worker instance; here we just trigger update
         // We cannot access the worker instance, so we rely on UpdateNotificationWorker path
         await NotificationService.createUpdateNotificationWorker(
-          BDPlugin.uiContext!,
           TaskWorker.taskToJsonString(task),
           BDPlugin.workerShareableData.notificationConfigJsonStrings.get(task.taskId),
           TaskStatus.running.valueOf(),
@@ -375,7 +374,7 @@ export class TaskWorker {
     task: Task,
     status: TaskStatus,
     prefs: dataPreferences.Preferences,
-    context?: common.UIAbilityContext,
+    context?: common.ApplicationContext,
     taskException?: TaskException,
     responseBody?: string,
     responseHeaders?: Map<string, string>,
@@ -383,7 +382,7 @@ export class TaskWorker {
     mimeType?: string,
     charSet?: string,
   ) {
-    const resolvedContext: common.UIAbilityContext | undefined = context ?? BDPlugin.uiContext
+    const resolvedContext: common.ApplicationContext | undefined = context ?? BDPlugin.applicationContext
     let removedFromReEnqueue = false;
     let shouldSignalEnd = false;
     let notificationConfigForReEnqueue: string | undefined;
@@ -582,7 +581,6 @@ export class TaskWorker {
     try {
       if (BDPlugin.workerShareableData?.notificationConfigJsonStrings.has(task.taskId)) {
         NotificationService.createUpdateNotificationWorker(
-          resolvedContext ?? BDPlugin.uiContext!,
           TaskWorker.taskToJsonString(task),
           BDPlugin.workerShareableData.notificationConfigJsonStrings.get(task.taskId),
           modifiedStatus.valueOf()
@@ -824,14 +822,14 @@ export class TaskWorker {
 
   public prefs ?: dataPreferences.Preferences
 
-  public applicationContext ?: common.UIAbilityContext
+  public applicationContext ?: common.ApplicationContext
   static taskException ?: TaskException
   static keyTasksMap = "com.bbflight.background_downloader.taskMap.v2"
 
   public workerParams?:collections.Map<string, string | number|boolean | ResumeData | undefined>
   //
-  constructor(applicationContext ?: common.UIAbilityContext,workerParams?:collections.Map<string, string | number | boolean | ResumeData | undefined>) {
-    //constructor(applicationContext?:common.UIAbilityContext,workerParams?:Map<string,ESObject>) {
+  constructor(applicationContext ?: common.ApplicationContext,workerParams?:collections.Map<string, string | number | boolean | ResumeData | undefined>) {
+    //constructor(applicationContext?:common.ApplicationContext,workerParams?:Map<string,ESObject>) {
     this.applicationContext = applicationContext
     this.workerParams = workerParams
   }
@@ -890,8 +888,4 @@ export function getTaskMap(prefs: dataPreferences.Preferences): Map<string, Task
 // workerPort.onerror = (err: ErrorEvent) => {
 //   console.error('workerPort onerror err is: ', err.message);
 // }
-
-
-
-
 

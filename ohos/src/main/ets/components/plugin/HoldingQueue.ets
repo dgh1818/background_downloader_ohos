@@ -241,14 +241,14 @@ export function sleep(ms: number): Promise<void> {
  * and in the context of the [HoldingQueue]
  */
 export class EnqueueItem {
-  context: common.UIAbilityContext;
+  context: common.ApplicationContext;
   task: Task;
   notificationConfigJsonString?: string;
   resumeData?: ResumeData;
   created: Date;
 
   constructor(
-    context: common.UIAbilityContext,
+    context: common.ApplicationContext,
     task: Task,
     notificationConfigJsonString?: string,
     resumeData?: ResumeData,
@@ -292,7 +292,7 @@ export class EnqueueItem {
 
       let options: preferences.Options = { name: 'DEFAULT' };
       let defaultPref = preferences.getPreferencesSync(this.context, options);
-      //(BDPlugin.uiContext!, options);
+      //(BDPlugin.applicationContext!, options);
 
       // TaskWorker.processStatusUpdate(
       //   this.task,
