@@ -2,7 +2,7 @@ import {Auth} from './Auth'
 import { ArrayList, collections, lang, uri, url } from '@kit.ArkTS';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
-import { suggestFilename } from './Helper';
+import { suggestFilename, baseDirPath } from './Helper';
 import { PathUtils } from '@ohos/flutter_ohos';
 
 @Sendable
@@ -271,7 +271,7 @@ export class Task {
   //   return fs.accessSync(path);
   // }
 
-  filePath(context: common.UIAbilityContext, withFilename?: string): string {
+  filePath(context: common.ApplicationContext, withFilename?: string): string {
     if (this.isMultiUploadTask() && withFilename === undefined) return "";
     const filenameToUse = withFilename ?? this.filename;
 
@@ -300,7 +300,11 @@ export class Task {
       // fall through to default behaviour if no absolute component was provided
     }
 
-    const baseDir = PathUtils.getFilesDir(context.getApplicationContext()) + '/flutter';
+    const resolvedBaseDir = baseDirPath(context, this.baseDirectory);
+    const baseDir =
+      resolvedBaseDir && resolvedBaseDir.length > 0
+        ? resolvedBaseDir
+        : PathUtils.getFilesDir(context.getApplicationContext()) + '/flutter';
     if (baseDir === undefined) {
       throw new Error("External storage is requested but not available");
     }
@@ -310,7 +314,7 @@ export class Task {
   }
 
   withSuggestedFilenameFromResponseHeaders(
-    context: common.UIAbilityContext,
+    context: common.ApplicationContext,
     responseHeaders: Map<string, string>,
     unique: boolean = false
   ): Task {
