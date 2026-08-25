@@ -458,7 +458,7 @@ export class TaskStatus_fun {
   ]);
 
   public static isNotFinalState(s: TaskStatus | string | null | undefined): boolean {
-    if (!s) return false;
+    if (s === null || s === undefined) return false;
     // 如果传入的是字符串，也尝试按字符串比较
     return TaskStatus_fun.nonFinal.has(s as TaskStatus);
   }
@@ -511,16 +511,16 @@ export class TaskStatusUpdate {
    * 返回用于在 backgroundChannel 上 post "statusUpdate" 的参数数组
    * 与 Kotlin 版本保持一致：failed 分支返回不同字段列表，其他分支按 isFinalState/complete/notFound 判定。
    */
-  get argList(): Array<string|number|Map<string,string>|undefined> {
+  get argList(): Array<string|number|Map<string,string>|null> {
     const ordinal = TaskStatus_fun.ordinal(this.taskStatus);
 
     if (this.taskStatus === TaskStatus.failed) {
       return [
         ordinal,
-        this.exception?.type?.toString() ,
-        this.exception?.description ,
-        this.exception?.httpResponseCode,
-        this.responseBody,
+        this.exception?.type?.toString() ?? ExceptionType.general,
+        this.exception?.description ?? "",
+        this.exception?.httpResponseCode ?? -1,
+        this.responseBody ?? null,
       ];
     } else {
       const isFinal = TaskStatus_fun.isFinalState(this.taskStatus);
@@ -529,11 +529,11 @@ export class TaskStatusUpdate {
 
       return [
         ordinal,
-        isFinal ? this.responseBody ?? undefined : undefined,
-        isFinal ? this.responseHeaders ?? undefined : undefined,
-        statusIsCompleteOrNotFound ? this.responseStatusCode ?? undefined : undefined,
-        isFinal ? this.mimeType ?? undefined : undefined,
-        isFinal ? this.charSet ?? undefined : undefined,
+        isFinal ? this.responseBody ?? null : null,
+        isFinal ? this.responseHeaders ?? null : null,
+        statusIsCompleteOrNotFound ? this.responseStatusCode ?? null : null,
+        isFinal ? this.mimeType ?? null : null,
+        isFinal ? this.charSet ?? null : null,
       ];
     }
   }
@@ -555,8 +555,8 @@ export class TaskException {
 
   constructor(type: string,httpResponseCode?: number,description?: string) {
     this.type = type;
-    this.httpResponseCode = httpResponseCode;
-    this.description = description;
+    this.httpResponseCode = httpResponseCode ?? -1;
+    this.description = description ?? "";
   }
 }
 

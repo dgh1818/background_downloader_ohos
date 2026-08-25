@@ -3,7 +3,6 @@ import {
   BaseDirectory,
   ExceptionType,
   ResumeData,
-  ResumeDataInterface,
   TaskException,
   TaskStatus,
   Task
@@ -85,29 +84,15 @@ class DownloadTaskWorker extends TaskWorker {
   }
 
   /**
-   * Attempt to allow resume after failure by sending resume data
-   * back to Dart
+   * Clean up temp files after failure.
    *
-   * If this is not possible, the temp file will be deleted
+   * This intentionally disables resume-from-temp behavior for failed downloads.
    */
 
   private async prepResumeAfterFailure() {
-
-
-    if (this.serverAcceptsRanges && this.bytesTotal + this.startByte > (1 << 20)) {
-      let init: ResumeDataInterface = {
-        task: this.task!,
-        data: this.tempFilePath,
-        requiredStartByte: this.bytesTotal + this.startByte,
-        eTag: this.eTagHeader,
-
-      }
-      // if failure can be resumed, post resume data
-      super.processResumeData(new ResumeData(init), this.prefs!)
-    } else {
-      // if it cannot be resumed, delete the temp file
-      this.deleteTempFile();
-    }
+    // Always clean up temp files on failure to avoid storage buildup.
+    // This disables resume-from-temp behavior for failed downloads.
+    this.deleteTempFile();
   }
 
   private prepareResume(headers: Map<string, string>): boolean {
@@ -283,6 +268,7 @@ class DownloadTaskWorker extends TaskWorker {
         case TaskStatus.complete:
           if (tempFile) {
             fs.copyFileSync(tempFile, destFilePath)
+            this.deleteTempFile()
           }
           return TaskStatus.complete
         case TaskStatus.canceled as number:
@@ -430,7 +416,22 @@ workerPort.onmessage = async (event: MessageEvents) => {
       worker.eTag = resumeETag
       const prefOptions: preferences.Options = { name: 'DEFAULT' }
       worker.prefs = preferences.getPreferencesSync(appContext, prefOptions)
-      await worker.startDoTask();
+
+      workerPort.postMessageWithSharedSendable({
+        command: 'statusUpdate',
+        status: TaskStatus.running,
+        taskJson: TaskWorker.taskToJsonString(worker.task!),
+      });
+
+      let status = await worker.startDoTask();
+      workerPort.postMessageWithSharedSendable({
+        command: 'statusUpdate',
+        status: status,
+        taskJson: TaskWorker.taskToJsonString(worker.task!),
+        exception: worker.taskException,
+        responseBody: worker.responseBody,
+        responseStatusCode: worker.responseStatusCode
+      });
     }
       break;
     default:

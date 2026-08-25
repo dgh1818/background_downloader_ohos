@@ -26,7 +26,7 @@ function sleep(ms: number): Promise<void> {
 function booleanResultHandler(completer: Deferred<boolean>): MethodResult {
   return {
     success: (result?: Object) => {
-      completer.resolve(result === true);
+      completer.resolve(true);
     },
     error: () => {
       completer.resolve(false);
@@ -62,6 +62,7 @@ export class QueueService {
     };
     QueueService.backgroundPostQueue.push(pending);
     QueueService.ensureBackgroundPostProcessing();
+    pending.completer.resolve(undefined);
     return pending.completer.promise;
   }
 
@@ -129,8 +130,6 @@ export class QueueService {
         await QueueService.dispatchBackgroundPost(pending.post);
       } catch (error) {
         console.error(TAG, 'Error dispatching background post', error);
-      } finally {
-        pending.completer.resolve(undefined);
       }
     }
   }
@@ -169,17 +168,16 @@ export class QueueService {
       return;
     }
 
-    const argList: Object[] = [TaskWorker.taskToJsonString(bgPost.task)];
+    const argList: (Object | null)[] = [TaskWorker.taskToJsonString(bgPost.task)];
     if (Array.isArray(bgPost.arg)) {
-      argList.push(...bgPost.arg as Object[]);
+      argList.push(...bgPost.arg as (Object | null)[]);
     } else {
       argList.push(bgPost.arg);
     }
 
     const completer = createDeferred<boolean>();
     try {
-      channel.invokeMethod(bgPost.method, argList);
-      completer.resolve(true);
+      channel.invokeMethod(bgPost.method, argList, booleanResultHandler(completer));
       // console.error(
       //   TaskWorker.TAG,
       //   ` trying to post ${bgPost.method} to background channel`
@@ -192,10 +190,13 @@ export class QueueService {
       completer.resolve(false);
     }
 
-    const success = await completer.promise;
-    if (bgPost.onFail && (BDPlugin.forceFailPostOnBackgroundChannel || !success)) {
-      await bgPost.onFail();
-    }
+    completer.promise.then(async (success: boolean) => {
+      if (bgPost.onFail && (BDPlugin.forceFailPostOnBackgroundChannel || !success)) {
+        await bgPost.onFail();
+      }
+    }).catch((error: Error) => {
+      console.error(TAG, 'Error handling background post result', error);
+    });
   }
 }
 
@@ -207,10 +208,10 @@ export class QueueService {
 export class BackgroundPost {
   readonly task: Task;
   readonly method: string;
-  readonly arg: (string | number | Map<string, string> |boolean| undefined)[];
+  readonly arg: (string | number | Map<string, string> | boolean | null)[];
   readonly onFail?: () => Promise<void>;
 
-  constructor(task: Task, method: string, arg: (string | number | Map<string, string> | boolean |undefined)[], onFail?: () => Promise<void>) {
+  constructor(task: Task, method: string, arg: (string | number | Map<string, string> | boolean | null)[], onFail?: () => Promise<void>) {
     this.task = task;
     this.method = method;
     this.arg = arg;

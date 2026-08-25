@@ -3,7 +3,6 @@ import {
   BaseDirectory,
   ExceptionType,
   ResumeData,
-  ResumeDataInterface,
   TaskException,
   TaskStatus,
   Task
@@ -102,27 +101,15 @@ class DownloadTaskWorker extends TaskWorker {
   }
 
   /**
-   * Attempt to allow resume after failure by sending resume data
-   * back to Dart
+   * Clean up temp files after failure.
    *
-   * If this is not possible, the temp file will be deleted
+   * This intentionally disables resume-from-temp behavior for failed downloads.
    */
 
   private async prepResumeAfterFailure() {
-    if (this.serverAcceptsRanges && this.bytesTotal + this.startByte > (1 << 20)) {
-      let init: ResumeDataInterface = {
-        task: this.task!,
-        data: this.tempFilePath,
-        requiredStartByte: this.bytesTotal + this.startByte,
-        eTag: this.eTagHeader,
-
-      }
-      // if failure can be resumed, post resume data
-      super.processResumeData(new ResumeData(init), this.prefs!)
-    } else {
-      // if it cannot be resumed, delete the temp file
-      this.deleteTempFile();
-    }
+    // Always clean up temp files on failure to avoid storage buildup.
+    // This disables resume-from-temp behavior for failed downloads.
+    this.deleteTempFile();
   }
 
   private prepareResume(headers: Map<string, string>): boolean {
@@ -197,15 +184,127 @@ class DownloadTaskWorker extends TaskWorker {
       let prepared = false;
       let dataReceived = false;
       let responseCode = 0;
+      let settled = false;
+      let streamEnded = false;
 
       const cleanup = (status: TaskStatus) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
         try {
           if (outputStream) {
             fs.closeSync(outputStream);
+            outputStream = undefined;
           }
         } catch (_) {
         }
         resolve(status);
+      };
+
+      const failWithHttpResponse = (code: number) => {
+        try {
+          if (outputStream) {
+            fs.closeSync(outputStream);
+            outputStream = undefined;
+          }
+        } catch (_) {
+        }
+        if (tempFile) {
+          this.deleteTempFile();
+        }
+        this.responseStatusCode = code;
+        this.taskException = new TaskException(ExceptionType.httpResponse, code, "");
+        cleanup(code == 404 ? TaskStatus.notFound : TaskStatus.failed);
+      };
+
+      const finishAsComplete = () => {
+        try {
+          if (outputStream) {
+            fs.closeSync(outputStream);
+            outputStream = undefined;
+          }
+          if (tempFile) {
+            fs.copyFileSync(tempFile, destFilePath);
+            console.error(DownloadTaskWorker.DownloadTaskWorkerTag, "copied tempFile to dest", tempFile, destFilePath);
+            this.deleteTempFile();
+          }
+          workerPort.postMessage({
+            command: "progressUpdate",
+            progress: 1.0,
+            expectedFileSize: contentLength,
+            taskJson: TaskWorker.taskToJsonString(task),
+            downloadSpeed: -1.0,
+            timeRemaining: -1000
+          });
+          cleanup(TaskStatus.complete);
+        } catch (e) {
+          let message = (e as BusinessError).message;
+          this.setTaskException(message);
+          cleanup(TaskStatus.failed);
+        }
+      };
+
+      const finishIfResponseComplete = () => {
+        if (settled || responseCode == 0) {
+          return;
+        }
+
+        this.responseStatusCode = responseCode;
+        if (responseCode < 200 || responseCode > 206) {
+          failWithHttpResponse(responseCode);
+          return;
+        }
+
+        if (!prepared) {
+          this.taskException = new TaskException(
+            ExceptionType.general,
+            undefined,
+            "Download completed without response headers"
+          );
+          cleanup(TaskStatus.failed);
+          return;
+        }
+
+        const hasCompletePayload =
+          streamEnded || (contentLength > 0 && this.bytesTotal >= contentLength) || (contentLength <= 0 && dataReceived);
+        if (hasCompletePayload) {
+          finishAsComplete();
+        }
+      };
+
+      const postProgressIfNeeded = (received: number, total: number) => {
+        const effectiveTotal = total > 0 ? total : contentLength;
+        if (effectiveTotal <= 0) {
+          return;
+        }
+
+        const effectiveReceived = Math.max(this.bytesTotal, received);
+        this.bytesTotal = effectiveReceived;
+        const rawProgress = Number((effectiveReceived / effectiveTotal).toFixed(6));
+        const progressValue = Math.min(1.0, Math.max(rawProgress, this.lastProgressPct >= 0 ? this.lastProgressPct / 100 : 0));
+        const progressPct = Math.round(progressValue * 100);
+        if (this.lastProgressPct >= 100 && progressPct >= 100) {
+          return;
+        }
+
+        const now = Date.now();
+        const pctDelta = this.lastProgressPct >= 0 ? Math.abs(progressPct - this.lastProgressPct) : 100;
+        const timeDelta = now - this.lastProgressTime;
+        if (pctDelta < DownloadTaskWorker.progressPctThreshold && timeDelta < DownloadTaskWorker.progressTimeMsThreshold) {
+          return;
+        }
+
+        this.lastProgressPct = progressPct;
+        this.lastProgressTime = now;
+        workerPort.postMessage({
+          command: "progressUpdate",
+          progress: progressValue,
+          expectedFileSize: effectiveTotal,
+          taskJson: TaskWorker.taskToJsonString(task!),
+          downloadSpeed: -1,
+          timeRemaining: -1000
+        });
       };
 
       httpRequest.on("headersReceive", (headerObj: Object) => {
@@ -370,6 +469,8 @@ class DownloadTaskWorker extends TaskWorker {
             fs.writeSync(outputStream.fd, buffer);
             //console.error(DownloadTaskWorker.DownloadTaskWorkerTag, "write chunk bytes", bytes.byteLength, "total", this.bytesTotal);
           }
+          postProgressIfNeeded(this.bytesTotal, contentLength);
+          finishIfResponseComplete();
         } catch (e) {
           let message = (e as BusinessError).message;
           this.setTaskException(message);
@@ -380,29 +481,8 @@ class DownloadTaskWorker extends TaskWorker {
       httpRequest.on("dataReceiveProgress", (info: http.DataReceiveProgressInfo) => {
         const received = info.receiveSize ?? 0;
         const total = info.totalSize ?? contentLength;
-        this.bytesTotal = Math.max(this.bytesTotal, received);
-        if (total > 0) {
-          const progressValue = Math.min(1.0, Number((received / total).toFixed(6)));
-          const progressPct = Math.round(progressValue * 100);
-          const now = Date.now();
-          const pctDelta = this.lastProgressPct >= 0 ? Math.abs(progressPct - this.lastProgressPct) : 100;
-          const timeDelta = now - this.lastProgressTime;
-          if (pctDelta < DownloadTaskWorker.progressPctThreshold && timeDelta < DownloadTaskWorker.progressTimeMsThreshold) {
-            return;
-          }
-          this.lastProgressPct = progressPct;
-          this.lastProgressTime = now;
-          // Use a non-integer sentinel for downloadSpeed to keep type as double over the channel
-          //const downloadSpeedValue = this.task?.providesProgressUpdates() ? -1.000001 : -1.000001;
-          workerPort.postMessage({
-            command: "progressUpdate",
-            progress: received / total,
-            expectedFileSize: total,
-            taskJson: TaskWorker.taskToJsonString(task!),
-            downloadSpeed: -1,
-            timeRemaining: -1000
-          });
-        }
+        postProgressIfNeeded(received, total);
+        finishIfResponseComplete();
         // console.error(
         //   DownloadTaskWorker.DownloadTaskWorkerTag,
         //   "dataReceiveProgress receivedSize",
@@ -413,36 +493,12 @@ class DownloadTaskWorker extends TaskWorker {
       });
 
       httpRequest.on("dataEnd", async () => {
+        streamEnded = true;
         if (!prepared) {
-          cleanup(TaskStatus.failed);
+          finishIfResponseComplete();
           return;
         }
-        try {
-          if (outputStream) {
-            fs.closeSync(outputStream);
-            outputStream = undefined;
-          }
-          if (tempFile) {
-            fs.copyFileSync(tempFile, destFilePath);
-            console.error(DownloadTaskWorker.DownloadTaskWorkerTag, "copied tempFile to dest", tempFile, destFilePath);
-            //await this.saveFileToDownloads(tempFile, this.task!.filename);
-            this.deleteTempFile();
-          }
-          // push a final progress update to 100% when finished (even if length unknown)
-          workerPort.postMessage({
-            command: "progressUpdate",
-            progress: 1.0,
-            expectedFileSize: contentLength,
-            taskJson: TaskWorker.taskToJsonString(task),
-            downloadSpeed: -1.0,
-            timeRemaining: -1000
-          });
-          cleanup(TaskStatus.complete);
-        } catch (e) {
-          let message = (e as BusinessError).message;
-          this.setTaskException(message);
-          cleanup(TaskStatus.failed);
-        }
+        finishIfResponseComplete();
       });
 
       try {
@@ -450,20 +506,20 @@ class DownloadTaskWorker extends TaskWorker {
         httpOptions.expectDataType = http.HttpDataType.ARRAY_BUFFER;
         // Use streaming request and rely on dataReceive/dataEnd callbacks to write incrementally
         responseCode = await httpRequest.requestInStream(this.task!.url, httpOptions);
+        this.responseStatusCode = responseCode;
         console.error(DownloadTaskWorker.DownloadTaskWorkerTag, "request finished (stream), responseCode", responseCode);
-
-        // If headersReceive/dataEnd did not finish, fall back to response code
-        if (prepared == false) {
-          const code = responseCode || 0;
-          if (code < 200 || code > 206) {
-            this.taskException = new TaskException(ExceptionType.httpResponse, code, "");
-            cleanup(code == 404 ? TaskStatus.notFound : TaskStatus.failed);
-          } else {
-            console.error(DownloadTaskWorker.DownloadTaskWorkerTag, "prepared false but code ok", code);
-          }
-        }
+        finishIfResponseComplete();
       } catch (e) {
         let message = (e as BusinessError).message;
+        const receivedAllBytes = contentLength > 0 && this.bytesTotal >= contentLength;
+        if (prepared && receivedAllBytes) {
+          console.warn(
+            DownloadTaskWorker.DownloadTaskWorkerTag,
+            `requestInStream threw after full payload, completing task; bytesTotal=${this.bytesTotal}, contentLength=${contentLength}, error=${message}`
+          );
+          finishAsComplete();
+          return;
+        }
         this.setTaskException(message);
         console.error(DownloadTaskWorker.DownloadTaskWorkerTag, "request threw", message);
         cleanup(TaskStatus.failed);

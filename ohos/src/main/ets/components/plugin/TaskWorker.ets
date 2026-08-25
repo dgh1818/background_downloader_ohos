@@ -20,6 +20,7 @@ import { Auth} from './Auth'
 import { http } from '@kit.NetworkKit'
 import preferences from '@ohos.data.preferences'
 import { BusinessError } from '@kit.BasicServicesKit';
+import { ImmichRequestState } from './ImmichRequestState'
 
 interface PlainAuthJson {
   accessToken?: string;
@@ -171,7 +172,7 @@ export class TaskWorker {
   }
   //
   public static async postOnBackgroundChannel(
-    method: string, task: Task, arg: (string | number | Map<string, string> |boolean| undefined)[], onFail?: () => Promise<void>
+    method: string, task: Task, arg: (string | number | Map<string, string> | boolean | null)[], onFail?: () => Promise<void>
   ): Promise<void> {
     let bgPost = new BackgroundPost(task, method, arg, onFail)
     return QueueService.postOnBackgroundChannel(bgPost)
@@ -252,7 +253,7 @@ export class TaskWorker {
       "resumeData", resumeData.task, [
       resumeData.data,
       resumeData.requiredStartByte,
-      resumeData.eTag
+      resumeData.eTag ?? null
     ],
       async ()=>{
         // unsuccessful post, so store in local prefs
@@ -439,11 +440,11 @@ export class TaskWorker {
 
     switch (modifiedStatus) {
       case TaskStatus.complete:
-        TaskWorker.processProgressUpdate(task, 1.0, prefs);
+        await TaskWorker.processProgressUpdate(task, 1.0, prefs);
         break;
       case TaskStatus.failed as number:
         if (!retryNeeded) {
-          TaskWorker.processProgressUpdate(task, -1.0, prefs)
+          await TaskWorker.processProgressUpdate(task, -1.0, prefs)
         }
         break;
       case TaskStatus.canceled:
@@ -452,14 +453,14 @@ export class TaskWorker {
           await BDPlugin.workerShareableData!.withLock(() => {
             BDPlugin.workerShareableData!.cancelUpdateSentForTaskId.set(task.taskId, systemDateTime.getTime(false));
           })
-          TaskWorker.processProgressUpdate(task, -2.0, prefs)
+          await TaskWorker.processProgressUpdate(task, -2.0, prefs)
         }
         break;
       case TaskStatus.notFound:
-        TaskWorker.processProgressUpdate(task, -3.0, prefs)
+        await TaskWorker.processProgressUpdate(task, -3.0, prefs)
         break;
       case TaskStatus.paused as number:
-        TaskWorker.processProgressUpdate(task, -5.0, prefs)
+        await TaskWorker.processProgressUpdate(task, -5.0, prefs)
         break;
       default:
         break;
@@ -494,7 +495,7 @@ export class TaskWorker {
 
     if (canSendStatusUpdate && (task.providesStatusUpdates() || retryNeeded)) {
       console.error("6");
-      let arg = taskStatusUpdate.argList as  (string | number | Map<string, string> | undefined)[]
+      let arg = taskStatusUpdate.argList as (string | number | Map<string, string> | null)[]
       await TaskWorker.postOnBackgroundChannel("statusUpdate", task, arg, async () => {
         // unsuccessful post, so store in local prefs
         console.error(TaskWorker.TAG, "Could not post status update -> storing locally")
@@ -664,6 +665,7 @@ export class TaskWorker {
       httpOptions = {
         method: this.task.httpRequestMethod as http.RequestMethod,
         //header: headerRecord,
+        readTimeout: requestTimeoutSeconds*1000,
         connectTimeout: requestTimeoutSeconds*1000,
         usingProxy:useProxy?proxy:false,
       };
@@ -682,6 +684,7 @@ export class TaskWorker {
           //console.error(BDPlugin.TAG+"key:"+key+" value:"+value);
         }
       });
+      header = ImmichRequestState.applyToHeaders(this.applicationContext, header, this.task.url);
       return this.connectAndProcess(httpOptions,header);
 
     } catch (err) {
@@ -888,4 +891,3 @@ export function getTaskMap(prefs: dataPreferences.Preferences): Map<string, Task
 // workerPort.onerror = (err: ErrorEvent) => {
 //   console.error('workerPort onerror err is: ', err.message);
 // }
-

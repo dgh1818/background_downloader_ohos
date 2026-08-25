@@ -459,6 +459,9 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
       case 'configHoldingQueue':
         this.methodConfigHoldingQueue(call, result);
         break;
+      case 'enqueue':
+        this.methodEnqueue(call, result);
+        break;
       case 'enqueueAll':
         this.methodEnqueueAll(call, result);
         break;
@@ -533,6 +536,93 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
 
     prefs.flushSync();
     console.info(BDPlugin.TAG, "Setting preference key" + key + ":" + value)
+  }
+
+  /**
+   * Enqueue one task
+   */
+  private async methodEnqueue(call: MethodCall, result: MethodResult) {
+    const applicationContext = BDPlugin.applicationContext;
+    if (applicationContext === undefined) {
+      result.success(false);
+      return;
+    }
+
+    const args = call.args as Array<string | number | null | undefined>;
+    const taskJsonString = args[0] as string | undefined;
+    if (!taskJsonString) {
+      result.success(false);
+      return;
+    }
+
+    let task: Task;
+    try {
+      task = Task.fromPlain(JSON.parse(taskJsonString) as Task);
+    } catch (e) {
+      console.error(BDPlugin.TAG, `Could not decode task: ${e}`);
+      result.success(false);
+      return;
+    }
+
+    const notificationConfigJsonString = (args[1] as string | null | undefined) ?? undefined;
+    let resumeData: ResumeData | undefined = undefined;
+    if (args.length >= 5) {
+      const resumeDataString = (args[2] as string | null | undefined) ?? "";
+      const requiredStartByte = (args[3] as number | null | undefined) ?? 0;
+      const eTag = (args[4] as string | null | undefined) ?? undefined;
+      resumeData = new ResumeData({
+        task: task,
+        data: resumeDataString,
+        requiredStartByte: requiredStartByte,
+        eTag: eTag,
+      });
+    }
+
+    const bgChannel = BDPlugin.methodbackgroundChannel(this);
+    if (bgChannel !== undefined) {
+      BDPlugin.bgChannelByTaskId.set(task.taskId, bgChannel);
+    } else {
+      console.error(BDPlugin.TAG, `Could not find backgroundChannel for taskId ${task.taskId}`);
+    }
+
+    if (BDPlugin.holdingQueue == undefined) {
+      const success = await BDPlugin.doEnqueue(
+        applicationContext,
+        task,
+        notificationConfigJsonString,
+        resumeData,
+        0,
+      );
+      result.success(success);
+      return;
+    }
+
+    try {
+      const validateUrl = decodeURIComponent(task.url);
+      if (!validateUrl) {
+        console.error(BDPlugin.TAG, `Invalid URL for taskId ${task.taskId}`);
+        result.success(false);
+        return;
+      }
+    } catch (e) {
+      console.error(BDPlugin.TAG, `Malformed or undecodable URL for taskId ${task.taskId}`);
+      result.success(false);
+      return;
+    }
+
+    await BDPlugin.holdingQueue.add(
+      new EnqueueItem(
+        applicationContext,
+        task,
+        notificationConfigJsonString,
+        resumeData,
+      ),
+    );
+
+    const options: preferences.Options = { name: 'DEFAULT' };
+    const prefs = preferences.getPreferencesSync(applicationContext, options);
+    await TaskWorker.processStatusUpdate(task, TaskStatus.enqueued, prefs, applicationContext);
+    result.success(true);
   }
 
   /**
