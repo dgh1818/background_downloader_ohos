@@ -1,5 +1,14 @@
 import { common } from '@kit.AbilityKit';
+import fs from '@ohos.file.fs';
 import preferences from '@ohos.data.preferences';
+
+export interface ImmichTlsState {
+  caBundlePath: string;
+  certPath: string;
+  keyPath: string;
+  certType: string;
+  keyPassword: string;
+}
 
 interface StoredRequestCookie {
   name: string;
@@ -22,6 +31,11 @@ export class ImmichRequestState {
   private static readonly PREF_NAME: string = "Immich::ClientCert";
   private static readonly KEY_HEADERS: string = "requestHeaders";
   private static readonly KEY_COOKIES: string = "cookies";
+  private static readonly KEY_CERT_PATH: string = "certPath";
+  private static readonly KEY_KEY_PATH: string = "keyPath";
+  private static readonly KEY_CERT_TYPE: string = "certType";
+  private static readonly KEY_KEY_PASSWORD: string = "keyPassword";
+  private static readonly CA_BUNDLE_FILE_NAME: string = "ca_bundle.pem";
 
   public static applyToHeaders(
     context: common.ApplicationContext | undefined,
@@ -53,6 +67,49 @@ export class ImmichRequestState {
       ? `${existingCookie}; ${cookie}`
       : cookie;
     return effectiveHeaders;
+  }
+
+  public static loadTlsState(
+    context: common.ApplicationContext | undefined
+  ): ImmichTlsState {
+    if (context === undefined) {
+      return ImmichRequestState.emptyTlsState();
+    }
+
+    const options: preferences.Options = { name: ImmichRequestState.PREF_NAME };
+    const pref = preferences.getPreferencesSync(context, options);
+    const certPath = pref.getSync(ImmichRequestState.KEY_CERT_PATH, "") as string;
+    const keyPath = pref.getSync(ImmichRequestState.KEY_KEY_PATH, "") as string;
+    const caBundlePath = `${context.filesDir}/ssl_client_cert/${ImmichRequestState.CA_BUNDLE_FILE_NAME}`;
+
+    return {
+      caBundlePath: ImmichRequestState.safeAccess(caBundlePath) ? caBundlePath : "",
+      certPath: ImmichRequestState.safeAccess(certPath) ? certPath : "",
+      keyPath: ImmichRequestState.safeAccess(keyPath) ? keyPath : "",
+      certType: pref.getSync(ImmichRequestState.KEY_CERT_TYPE, "P12") as string,
+      keyPassword: pref.getSync(ImmichRequestState.KEY_KEY_PASSWORD, "") as string,
+    };
+  }
+
+  private static emptyTlsState(): ImmichTlsState {
+    return {
+      caBundlePath: "",
+      certPath: "",
+      keyPath: "",
+      certType: "",
+      keyPassword: "",
+    };
+  }
+
+  private static safeAccess(path: string): boolean {
+    if (path.length === 0) {
+      return false;
+    }
+    try {
+      return fs.accessSync(path);
+    } catch (_) {
+      return false;
+    }
   }
 
   private static mergeStoredHeaders(

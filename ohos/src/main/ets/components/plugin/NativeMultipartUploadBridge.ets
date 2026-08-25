@@ -9,6 +9,11 @@ export interface NativeMultipartUploadRequestArgs {
   filePathsJson: string;
   fileNamesJson: string;
   fileContentTypesJson: string;
+  caBundlePath: string;
+  certPath: string;
+  keyPath: string;
+  certType: string;
+  keyPassword: string;
   connectTimeoutMs: number;
   readTimeoutMs: number;
 }
@@ -83,6 +88,11 @@ export function startNativeMultipartUpload(
     filePathsJson: requestArgs.filePathsJson,
     fileNamesJson: requestArgs.fileNamesJson,
     fileContentTypesJson: requestArgs.fileContentTypesJson,
+    caBundlePath: requestArgs.caBundlePath,
+    certPath: requestArgs.certPath,
+    keyPath: requestArgs.keyPath,
+    certType: requestArgs.certType,
+    keyPassword: requestArgs.keyPassword,
     connectTimeoutMs: requestArgs.connectTimeoutMs,
     readTimeoutMs: requestArgs.readTimeoutMs,
   };

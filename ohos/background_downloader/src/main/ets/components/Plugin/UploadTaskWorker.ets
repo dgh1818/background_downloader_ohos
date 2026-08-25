@@ -19,6 +19,7 @@ import {
   startNativeMultipartUpload
 } from '../../../../../../src/main/ets/components/plugin/NativeMultipartUploadBridge';
 import { NotificationConfig } from '../../../../../../src/main/ets/components/plugin/Notifications';
+import { ImmichRequestState, ImmichTlsState } from '../../../../../../src/main/ets/components/plugin/ImmichRequestState';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
@@ -421,6 +422,7 @@ class UploadTaskWorker extends TaskWorker {
       );
     });
     this.logHeaderMap('multipart header', headers);
+    const tlsState: ImmichTlsState = ImmichRequestState.loadTlsState(this.applicationContext);
 
     workerPort.postMessage({
       command: 'progressUpdate',
@@ -442,6 +444,11 @@ class UploadTaskWorker extends TaskWorker {
           filePathsJson: JSON.stringify(filePaths),
           fileNamesJson: JSON.stringify(fileNames),
           fileContentTypesJson: JSON.stringify(fileContentTypes),
+          caBundlePath: tlsState.caBundlePath,
+          certPath: tlsState.certPath,
+          keyPath: tlsState.keyPath,
+          certType: tlsState.certType,
+          keyPassword: tlsState.keyPassword,
           connectTimeoutMs: httpOptions.connectTimeout ?? 0,
           readTimeoutMs: httpOptions.readTimeout ?? 0,
         },

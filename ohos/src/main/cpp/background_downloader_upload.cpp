@@ -61,6 +61,11 @@ struct MultipartUploadTask {
   std::string file_paths_json;
   std::string file_names_json;
   std::string file_content_types_json;
+  std::string ca_bundle_path;
+  std::string cert_path;
+  std::string key_path;
+  std::string cert_type;
+  std::string key_password;
   int32_t connect_timeout_ms = 0;
   int32_t read_timeout_ms = 0;
   std::atomic<bool> cancelled{false};
@@ -1017,6 +1022,32 @@ void PerformCurlMultipartRequest(const std::shared_ptr<MultipartUploadTask>& tas
     curl_easy_setopt(handle.get(), CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(handle.get(), CURLOPT_SSL_VERIFYHOST, 0L);
   }
+  if (!task->ca_bundle_path.empty()) {
+    const CURLcode ca_result = curl_easy_setopt(handle.get(), CURLOPT_CAINFO, task->ca_bundle_path.c_str());
+    if (ca_result != CURLE_OK) {
+      fail_request("UPLOAD_TLS_CONFIG_FAILED", std::string("Failed to set CA bundle: ") + curl_easy_strerror(ca_result));
+      return;
+    }
+  }
+  if (!task->cert_path.empty()) {
+    CURLcode cert_result = curl_easy_setopt(handle.get(), CURLOPT_SSLCERT, task->cert_path.c_str());
+    if (cert_result == CURLE_OK && !task->cert_type.empty()) {
+      cert_result = curl_easy_setopt(handle.get(), CURLOPT_SSLCERTTYPE, task->cert_type.c_str());
+    }
+    if (cert_result == CURLE_OK && !task->key_password.empty()) {
+      cert_result = curl_easy_setopt(handle.get(), CURLOPT_KEYPASSWD, task->key_password.c_str());
+    }
+    if (cert_result == CURLE_OK && !task->key_path.empty() && task->key_path != task->cert_path &&
+        task->cert_type != "P12") {
+      cert_result = curl_easy_setopt(handle.get(), CURLOPT_SSLKEY, task->key_path.c_str());
+    }
+    if (cert_result != CURLE_OK) {
+      fail_request(
+          "UPLOAD_TLS_CONFIG_FAILED",
+          std::string("Failed to configure client certificate: ") + curl_easy_strerror(cert_result));
+      return;
+    }
+  }
 
   if (request_headers) {
     curl_easy_setopt(handle.get(), CURLOPT_HTTPHEADER, request_headers.get());
@@ -1092,6 +1123,11 @@ napi_value SendMultipartRequestAsync(napi_env env, napi_callback_info info) {
   task->file_paths_json = GetNamedStringProperty(env, args[0], "filePathsJson");
   task->file_names_json = GetNamedStringProperty(env, args[0], "fileNamesJson");
   task->file_content_types_json = GetNamedStringProperty(env, args[0], "fileContentTypesJson");
+  task->ca_bundle_path = GetNamedStringProperty(env, args[0], "caBundlePath");
+  task->cert_path = GetNamedStringProperty(env, args[0], "certPath");
+  task->key_path = GetNamedStringProperty(env, args[0], "keyPath");
+  task->cert_type = GetNamedStringProperty(env, args[0], "certType");
+  task->key_password = GetNamedStringProperty(env, args[0], "keyPassword");
   task->connect_timeout_ms = GetNamedInt32Property(env, args[0], "connectTimeoutMs");
   task->read_timeout_ms = GetNamedInt32Property(env, args[0], "readTimeoutMs");
   if (task->method.empty() || task->url.empty() || task->file_paths_json.empty()) {
