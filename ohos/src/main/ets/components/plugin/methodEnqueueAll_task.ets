@@ -1,13 +1,12 @@
+import { MethodChannel } from '@ohos/flutter_ohos';
 import { NotificationConfig } from './Notifications';
-import { ResumeData, Task, TaskStatus } from "./Models";
-import { TaskWorker } from "./TaskWorker";
+import { Task } from "./Models";
 import BDPlugin from "./BDPlugin";
-import { EnqueueItem } from './HoldingQueue';
-import { preferences } from "@kit.ArkData";
 
 export async function methodEnqueueAll_task(
   taskListJsonString: string,
   notificationConfigListJsonString: string,
+  channel?: MethodChannel,
 ): Promise<Array<boolean>> {
   console.error(BDPlugin.TAG + " enter methodEnqueueAll_task");
 
@@ -52,43 +51,7 @@ export async function methodEnqueueAll_task(
 
     let success = false;
     try {
-      if (BDPlugin.holdingQueue == undefined) {
-        success = await BDPlugin.doEnqueue(
-          applicationContext,
-          task,
-          notificationConfigJsonString,
-          undefined,
-          0,
-        );
-      } else {
-        // Validate URL
-        try {
-          const validateUrl = decodeURIComponent(task.url);
-          if (!validateUrl) {
-            console.error(BDPlugin.TAG, 'Invalid URL for taskId ' + task.taskId);
-            results.push(false);
-            continue;
-          }
-        } catch (e) {
-          console.log(BDPlugin.TAG, 'Malformed or undecodable URL for taskId ' + task.taskId);
-          results.push(false);
-          continue;
-        }
-
-        await BDPlugin.holdingQueue.add(
-          new EnqueueItem(
-            applicationContext,
-            task,
-            notificationConfigJsonString,
-            undefined,
-          ),
-        );
-
-        const options: preferences.Options = { name: 'DEFAULT' };
-        const pref_current = preferences.getPreferencesSync(applicationContext, options);
-        await TaskWorker.processStatusUpdate(task, TaskStatus.enqueued, pref_current, applicationContext);
-        success = true;
-      }
+      success = await BDPlugin.doEnqueue(applicationContext, task, notificationConfigJsonString, undefined, channel);
     } catch (e) {
       console.error(BDPlugin.TAG + ' Error processing task ' + task.taskId + ': ' + e);
       success = false;

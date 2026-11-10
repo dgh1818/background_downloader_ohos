@@ -75,7 +75,9 @@ export enum TaskWorkerKey {
   keyResumeDataData = "tempFilename",
   keyStartByte = "startByte",
   keyETag = "eTag",
-  keyTask = "Task"
+  keyTask = "Task",
+  keyRequestId = "requestId",
+  keyWifiNetId = "wifiNetId"
 }
 
 export class TaskWorker {
@@ -502,7 +504,15 @@ export class TaskWorker {
         TaskWorker.storeLocally(
           BDPlugin.keyStatusUpdateMap,
           task.taskId,
-          JSON.stringify(taskStatusUpdate),
+          JSON.stringify({
+            task: JSON.parse(TaskWorker.taskToJsonString(task)) as PlainTaskJson,
+            taskStatus: taskStatusUpdate.taskStatus,
+            exception: taskStatusUpdate.exception,
+            responseBody: taskStatusUpdate.responseBody,
+            responseStatusCode: taskStatusUpdate.responseStatusCode,
+            mimeType: taskStatusUpdate.mimeType,
+            charSet: taskStatusUpdate.charSet,
+          }),
           prefs
         )
       })
@@ -525,7 +535,10 @@ export class TaskWorker {
         // canceled because job constraints are violated (e.g. network unavailable)
         // We want to manage cancellation ourselves, so we cancel the job
 
-        let workManager = await workScheduler.obtainAllWorks();
+        const workManager = await workScheduler.obtainAllWorks().catch((error: BusinessError): workScheduler.WorkInfo[] => {
+          console.warn(BDPlugin.TAG, `Could not query scheduled work: ${error.message}`);
+          return [];
+        });
 
         for (let i = 0; i < workManager.length; i++) {
           if(!workManager) {
@@ -551,18 +564,12 @@ export class TaskWorker {
           }
         }
       }
-      BDPlugin.prefsLock.lockAsync<void>(async () => {
-        let tasksMap = getTaskMap(prefs)
-        console.error("getTaskMap success");
-        tasksMap.delete(task.taskId)
-        const serializedTasks: Record<string, string> = {};
-        tasksMap.forEach((value, key) => {
-          serializedTasks[key] = TaskWorker.taskToJsonString(value);
-        });
-        prefs.putSync(BDPlugin.keyTasksMap, JSON.stringify(serializedTasks));
-        console.error("putSync success");
+      await BDPlugin.prefsLock.lockAsync(() => {
+        const tasksMap = getTaskMap(prefs);
+        tasksMap.delete(task.taskId);
+        putTaskMap(prefs, tasksMap);
+        BDPlugin.removeWifiUpload(prefs, task.taskId);
         prefs.flushSync();
-        // 执行某些操作
       });
 
       console.error("cleanupTaskId");
@@ -840,6 +847,14 @@ export class TaskWorker {
 }
 
 
+export function putTaskMap(prefs: dataPreferences.Preferences, tasks: Map<string, Task>): void {
+  const serialized: Record<string, string> = {};
+  tasks.forEach((task, id) => {
+    serialized[id] = TaskWorker.taskToJsonString(task);
+  });
+  prefs.putSync(BDPlugin.keyTasksMap, JSON.stringify(serialized));
+}
+
 /** Return the map of tasks stored in preferences */
 export function getTaskMap(prefs: dataPreferences.Preferences): Map<string, Task> {
   const tasksMapJson = (prefs.getSync(BDPlugin.keyTasksMap, "{}") as string) ?? "{}";
@@ -863,9 +878,7 @@ export function getTaskMap(prefs: dataPreferences.Preferences): Map<string, Task
       result.set(taskId, task);
     } catch (e) {
       let error = e as BusinessError;
-      console.error("Error deserializing task with id "+taskId+": "+error.message + taskData);
-      prefs.putSync(BDPlugin.keyTasksMap, "{}");
-      prefs.flushSync();
+      console.error("Error deserializing task with id "+taskId+": "+error.message);
     }
   });
 

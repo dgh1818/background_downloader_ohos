@@ -60,4 +60,5 @@ target_link_libraries(background_downloader_upload PUBLIC
 
 target_link_libraries(background_downloader_upload PRIVATE
     "${BACKGROUND_DOWNLOADER_LIBCURL}"
+    net_connection
 )

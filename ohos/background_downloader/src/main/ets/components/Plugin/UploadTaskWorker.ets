@@ -57,6 +57,7 @@ class UploadTaskWorker extends TaskWorker {
   private lastNativeMultipartResponse?: NativeMultipartUploadResponse;
   private currentNativeMultipartRequestId?: number;
   private cancelRequested = false;
+  private wifiLost = false;
 
   constructor(
     applicationContext: common.ApplicationContext,
@@ -84,6 +85,15 @@ class UploadTaskWorker extends TaskWorker {
 
   public cancelCurrentUpload(): void {
     this.cancelRequested = true;
+    this.abortUpload();
+  }
+
+  public onWifiLost(): void {
+    this.wifiLost = true;
+    this.abortUpload();
+  }
+
+  private abortUpload(): void {
     const nativeMultipartRequestId = this.currentNativeMultipartRequestId;
     if (nativeMultipartRequestId !== undefined) {
       cancelNativeMultipartUpload(nativeMultipartRequestId);
@@ -114,6 +124,8 @@ class UploadTaskWorker extends TaskWorker {
         case TaskStatus.canceled as number:
           console.error(UploadTaskWorker.UploadTaskWorkerTag, `Canceled taskId ${this.task.taskId}`);
           return TaskStatus.canceled;
+        case TaskStatus.enqueued as number:
+          return TaskStatus.enqueued;
         case TaskStatus.failed as number:
           return TaskStatus.failed;
         case TaskStatus.complete as number: {
@@ -386,6 +398,13 @@ class UploadTaskWorker extends TaskWorker {
     if (!this.task) {
       return TaskStatus.failed;
     }
+    const taskId = this.task.taskId;
+    if (this.cancelRequested || TaskWorker.workerShareableData?.canceledTaskIds.has(taskId)) {
+      return TaskStatus.canceled;
+    }
+    if (this.wifiLost) {
+      return TaskStatus.enqueued;
+    }
     const multipartFiles = this.resolveMultipartUploadFiles();
     if (!multipartFiles) {
       return this.cancelRequested ? TaskStatus.canceled : TaskStatus.failed;
@@ -433,9 +452,14 @@ class UploadTaskWorker extends TaskWorker {
       timeRemaining: -1000,
     });
 
+    if (this.cancelRequested || TaskWorker.workerShareableData?.canceledTaskIds.has(taskId)) {
+      return TaskStatus.canceled;
+    }
     try {
       const operation = startNativeMultipartUpload(
         {
+          requestId: this.workerParams?.get(TaskWorkerKey.keyRequestId) as number,
+          wifiNetId: this.workerParams?.get(TaskWorkerKey.keyWifiNetId) as number,
           method: this.task.httpRequestMethod,
           url: this.task.url,
           headersJson: this.serializeStringMap(headers),
@@ -461,8 +485,11 @@ class UploadTaskWorker extends TaskWorker {
       return TaskStatus.complete;
     } catch (failure) {
       const uploadFailure = failure as NativeMultipartUploadFailure;
-      if (this.cancelRequested || uploadFailure.code === 'UPLOAD_CANCELED') {
+      if (this.cancelRequested || TaskWorker.workerShareableData?.canceledTaskIds.has(taskId)) {
         return TaskStatus.canceled;
+      }
+      if (this.wifiLost || uploadFailure.code === 'UPLOAD_WIFI_LOST') {
+        return TaskStatus.enqueued;
       }
       const message = uploadFailure.message ?? `${failure}`;
       this.taskException = new TaskException(ExceptionType.general, undefined, message);
@@ -608,6 +635,14 @@ workerPort.onmessage = async (event: MessageEvents) => {
   let workercommand = event.data as WorkerCommand;
 
   let command = workercommand.command;
+  if (command === 'cancelWork') {
+    activeUploadWorker?.cancelCurrentUpload();
+    return;
+  }
+  if (command === 'wifiLost') {
+    activeUploadWorker?.onWifiLost();
+    return;
+  }
   console.error(UploadTaskWorker.UploadTaskWorkerTag, `UploadTaskWorker: received message with command=${command}`);
   let sendableAppContext = workercommand.sendableAppContext;
   let taskWorkerData = workercommand.taskWorkerData;
@@ -656,6 +691,10 @@ workerPort.onmessage = async (event: MessageEvents) => {
       });
 
       let status = await worker.startDoTask();
+      if (status === TaskStatus.enqueued) {
+        workerPort.postMessage({ command: 'wifiDeferred' });
+        return;
+      }
       workerPort.postMessage({
         command: 'statusUpdate',
         status: status,
@@ -664,10 +703,6 @@ workerPort.onmessage = async (event: MessageEvents) => {
         responseBody: worker.responseBody,
         responseStatusCode: worker.responseStatusCode
       });
-    }
-      break;
-    case 'cancelWork': {
-      activeUploadWorker?.cancelCurrentUpload();
     }
       break;
     default:

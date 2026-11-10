@@ -1,4 +1,4 @@
-﻿import {
+import {
   FlutterPlugin,
   FlutterPluginBinding,
   MethodCall,
@@ -44,12 +44,14 @@ import { fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import dataPreferences from '@ohos.data.preferences'
 import { photoAccessHelper } from "@kit.MediaLibraryKit";
 import { dataSharePredicates, preferences } from "@kit.ArkData";
-import { workScheduler } from "@kit.BackgroundTasksKit";
+import { connection } from "@kit.NetworkKit";
 
 import { EnqueueItem, HoldingQueue } from './HoldingQueue'
-import { NotificationConfig, NotificationService } from './Notifications'
+import { NotificationService } from './Notifications'
 import { ResumeData, Task, RequireWiFi, TaskStatus, TaskException } from "./Models";
-import { getTaskMap, TaskWorker, TaskWorkerKey } from "./TaskWorker";
+import { getTaskMap, putTaskMap, TaskWorker, TaskWorkerKey } from "./TaskWorker";
+import { allocateMultipartRequestId, cancelNativeMultipartUpload, isMultipartRequestActive }
+  from "./NativeMultipartUploadBridge";
 import { methodEnqueueAll_task } from "./methodEnqueueAll_task";
 
 @Sendable
@@ -115,6 +117,13 @@ export class WorkerCommand {
   public workerShareableData: WorkerShareableData;
 }
 
+interface RunningWorker {
+  thread: worker.ThreadWorker;
+  wifiNetId: number;
+  requestId?: number;
+  wifiLost: boolean;
+}
+
 export default class BDPlugin implements FlutterPlugin, MethodCallHandler, AbilityAware {
   public static readonly TAG = "BackgroundDownloader"
   public static readonly keyTasksMap = "com.bbflight.background_downloader.taskMap.v2"
@@ -140,254 +149,347 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
   public static notificationButtonText = new Map<string, string>()
   // for localization
   public static firstBackgroundChannel?: MethodChannel;
+  private static attachedBackgroundChannels = new Set<MethodChannel>();
+  private static resumedBackgroundChannels = new Set<MethodChannel>();
   public static bgChannelByTaskId = new Map<string, MethodChannel>()
   public static flutterEngineByTaskId = new Map<string, FlutterEngine>();
-  // Avoid touching the enum at module eval time; initialize in onAttachedToAbility
+  // Avoid touching the enum at module eval time.
   public static requireWifi: RequireWiFi = 0 as RequireWiFi;
   public static workerShareableData: WorkerShareableData = new WorkerShareableData();
-  public static runningWorkers: Map<string, worker.ThreadWorker> = new Map<string, worker.ThreadWorker>();
+  private static runningWorkers = new Map<string, RunningWorker>();
+  private static taskLock = new ArkTSUtils.locks.AsyncLock();
+  private static wifiConnection?: connection.NetConnection;
+  private static restoredWifiUploads = false;
+  private static readonly keyWifiUploads = "com.bbflight.background_downloader.wifiUploads";
+  private static readonly keyCanceledTaskInstances = "com.bbflight.background_downloader.canceledTaskInstances";
   // <taskId, timeMillis>
   // <taskId>, acts as flag
   //public static parallelDownloadTaskWorkers = new Map<string, ParallelDownloadTaskWorker>() //Was a HashMap
   // for when WiFi requirement changes
-  public static taskIdsRequiringWiFi = new Set<string>()
   // by taskId
   public static forceFailPostOnBackgroundChannel = false
   public static prefsLock = new ArkTSUtils.locks.AsyncLock()
   // <taskId, size>
 
   public static holdingQueue?: HoldingQueue
+  private static holdingQueueConfigured = false;
   public static latestPluginInstance?: BDPlugin;
   public workCommand?:WorkerCommand;
+
+  static defaultWifiNetId(): number {
+    try {
+      const network = connection.getDefaultNetSync();
+      if (network.netId === 0) {
+        return 0;
+      }
+      const capabilities = connection.getNetCapabilitiesSync(network);
+      const bearers = capabilities.bearerTypes;
+      if (bearers.includes(connection.NetBearType.BEARER_WIFI) &&
+        !bearers.includes(connection.NetBearType.BEARER_CELLULAR) &&
+        !bearers.includes(connection.NetBearType.BEARER_VPN) &&
+        capabilities.networkCap?.includes(connection.NetCap.NET_CAPABILITY_NOT_VPN)) {
+        // The system default handle excludes VPNs. Check connected networks separately.
+        const networks = connection.getAllNetsSync();
+        if (networks.some((net) => net.netId === network.netId) &&
+          !networks.some((net) => net.netId !== network.netId &&
+            connection.getNetCapabilitiesSync(net).bearerTypes.includes(connection.NetBearType.BEARER_VPN))) {
+          return network.netId;
+        }
+      }
+    } catch (error) {
+      console.warn(BDPlugin.TAG, `Could not query default Wi-Fi: ${error}`);
+    }
+    return 0;
+  }
+
+  private static monitorWifi(): void {
+    if (BDPlugin.wifiConnection !== undefined) {
+      return;
+    }
+    const update = (lostNetId: number = 0): void => {
+      const wifiNetId = BDPlugin.defaultWifiNetId();
+      BDPlugin.runningWorkers.forEach((running) => {
+        if (running.wifiNetId !== 0 && !running.wifiLost &&
+          (running.wifiNetId === lostNetId || running.wifiNetId !== wifiNetId)) {
+          running.wifiLost = true;
+          try {
+            running.thread.postMessage({ command: "wifiLost" });
+          } catch (error) {
+            console.warn(BDPlugin.TAG, `Could not send wifiLost: ${error}`);
+          }
+        }
+      });
+      BDPlugin.holdingQueue?.advanceQueue();
+    };
+    try {
+      const listener = connection.createNetConnection();
+      listener.on("netAvailable", () => update());
+      listener.on("netCapabilitiesChange", () => update());
+      listener.on("netLost", (network: connection.NetHandle) => update(network.netId));
+      listener.on("netUnavailable", () => update());
+      BDPlugin.wifiConnection = listener;
+      listener.register((error) => {
+        if (error) {
+          BDPlugin.wifiConnection = undefined;
+          console.warn(BDPlugin.TAG, `Could not monitor Wi-Fi: ${error.code}`);
+        } else {
+          update();
+        }
+      });
+    } catch (error) {
+      BDPlugin.wifiConnection = undefined;
+      console.warn(BDPlugin.TAG, `Could not monitor Wi-Fi: ${error}`);
+    }
+  }
+
+  private static async restoreWifiUploads(prefs: preferences.Preferences, context: common.ApplicationContext,
+    channel?: MethodChannel): Promise<void> {
+    if (BDPlugin.restoredWifiUploads) {
+      return;
+    }
+    const uploads = BDPlugin.getWifiUploads(prefs);
+    const tasks = getTaskMap(prefs);
+    const canceled = BDPlugin.getCanceledTaskInstances(prefs);
+    for (const id of Object.keys(uploads)) {
+      const task = tasks.get(id);
+      if (task !== undefined && BDPlugin.isMultipartUpload(task) &&
+        !BDPlugin.isTaskActive(id) && !BDPlugin.workerShareableData.canceledTaskIds.has(id) &&
+        canceled[BDPlugin.taskInstanceKey(task)] !== true) {
+        const item = new EnqueueItem(context, task, uploads[id] || undefined);
+        item.requiresWiFi = true;
+        if (channel !== undefined && BDPlugin.attachedBackgroundChannels.has(channel) &&
+          !BDPlugin.bgChannelByTaskId.has(id)) {
+          BDPlugin.bgChannelByTaskId.set(id, channel);
+        }
+        BDPlugin.monitorWifi();
+        BDPlugin.holdingQueue = BDPlugin.holdingQueue ?? new HoldingQueue();
+        await BDPlugin.holdingQueue.add(item);
+      }
+    }
+    BDPlugin.restoredWifiUploads = true;
+  }
 
   static async doEnqueue(
     context: common.ApplicationContext,
     task: Task,
     notificationConfigJsonString?: string,
     resumeData?: ResumeData,
-    initialDelayMillis: number = 0,
-    //plugin?: BDPlugin
+    channel?: MethodChannel
   ): Promise<boolean> {
-
-    if (BDPlugin.holdingQueue) {
-      BDPlugin.holdingQueue.hostByTaskId.set(task.taskId, task.host() ?? "");
-    }
-    await BDPlugin.workerShareableData.withLock(() => {
-      BDPlugin.workerShareableData.canceledTaskIds.delete(task.taskId);
-      BDPlugin.workerShareableData.cancelUpdateSentForTaskId.delete(task.taskId);
-    });
-    console.error(BDPlugin.TAG, `Enqueuing task with id ${task.taskId}`);
-
-    const parameters: Record<string, string | number | boolean> = {};
-    parameters[TaskWorkerKey.keyTask] = TaskWorker.taskToJsonString(task) as string;
-    console.error(BDPlugin.TAG, `before if (notificationConfigJsonString !== undefined) {:`+notificationConfigJsonString !== undefined);
-    if (notificationConfigJsonString !== undefined) {
-      parameters[TaskWorkerKey.keyNotificationConfig] = notificationConfigJsonString;
+    return BDPlugin.taskLock.lockAsync<boolean>(async () => {
+      if (!BDPlugin.sendableAppContext || !BDPlugin.resolveWorkerPath(task.taskType) || !decodeURIComponent(task.url)) {
+        return false;
+      }
+      const prefs = preferences.getPreferencesSync(context, { name: "DEFAULT" });
+      if (BDPlugin.getCanceledTaskInstances(prefs)[BDPlugin.taskInstanceKey(task)] === true) {
+        return false;
+      }
+      await BDPlugin.restoreWifiUploads(prefs, context);
+      if (BDPlugin.isTaskActive(task.taskId)) {
+        return !BDPlugin.workerShareableData.canceledTaskIds.has(task.taskId);
+      }
+      const item = new EnqueueItem(context, task, notificationConfigJsonString, resumeData);
+      item.requiresWiFi = BDPlugin.isMultipartUpload(task) && BDPlugin.taskRequiresWifi(task);
       await BDPlugin.workerShareableData.withLock(() => {
-        BDPlugin.workerShareableData.notificationConfigJsonStrings.set(task.taskId, notificationConfigJsonString);
+        BDPlugin.workerShareableData.canceledTaskIds.delete(task.taskId);
+        BDPlugin.workerShareableData.cancelUpdateSentForTaskId.delete(task.taskId);
+        if (notificationConfigJsonString !== undefined) {
+          BDPlugin.workerShareableData.notificationConfigJsonStrings.set(task.taskId, notificationConfigJsonString);
+        }
       });
-    }
-    if (resumeData !== undefined) {
-      parameters[TaskWorkerKey.keyResumeDataData] = resumeData.data;
-      parameters[TaskWorkerKey.keyStartByte] = resumeData.requiredStartByte;
-      if (resumeData.eTag !== undefined) {
-        parameters[TaskWorkerKey.keyETag] = resumeData.eTag;
+      await BDPlugin.prefsLock.lockAsync(() => {
+        const tasks = getTaskMap(prefs);
+        tasks.set(task.taskId, task);
+        putTaskMap(prefs, tasks);
+        if (item.requiresWiFi) {
+          const uploads = BDPlugin.getWifiUploads(prefs);
+          uploads[task.taskId] = notificationConfigJsonString ?? "";
+          prefs.putSync(BDPlugin.keyWifiUploads, JSON.stringify(uploads));
+        }
+        prefs.flushSync();
+      });
+      if (channel !== undefined && BDPlugin.attachedBackgroundChannels.has(channel)) {
+        BDPlugin.bgChannelByTaskId.set(task.taskId, channel);
       }
+      await TaskWorker.processStatusUpdate(task, TaskStatus.enqueued, prefs, context);
+      if (item.requiresWiFi) {
+        BDPlugin.monitorWifi();
+        BDPlugin.holdingQueue = BDPlugin.holdingQueue ?? new HoldingQueue();
+      }
+      if (BDPlugin.holdingQueue !== undefined && (item.requiresWiFi || BDPlugin.holdingQueueConfigured)) {
+        await BDPlugin.holdingQueue.add(item);
+        return true;
+      }
+      NotificationService.registerEnqueue(item, true);
+      try {
+        BDPlugin.startWorker(item, 0);
+        return true;
+      } catch (error) {
+        console.error(BDPlugin.TAG, `Unable to start task ${task.taskId}: ${error}`);
+        await TaskWorker.processStatusUpdate(task, TaskStatus.failed, prefs, context);
+        return true;
+      }
+    });
+  }
+
+  static async startQueuedTask(item: EnqueueItem): Promise<void> {
+    await BDPlugin.taskLock.lockAsync(async () => {
+      const queue = BDPlugin.holdingQueue;
+      if (!queue?.hostByTaskId.has(item.task.taskId) || BDPlugin.workerShareableData.canceledTaskIds.has(item.task.taskId)) {
+        return;
+      }
+      if (item.requiresWiFi) {
+        BDPlugin.monitorWifi();
+      }
+      const wifiNetId = item.requiresWiFi ? BDPlugin.defaultWifiNetId() : 0;
+      if (item.requiresWiFi && wifiNetId === 0) {
+        await queue.reEnqueue(item);
+        return;
+      }
+      try {
+        BDPlugin.startWorker(item, wifiNetId);
+      } catch (error) {
+        console.error(BDPlugin.TAG, `Unable to start task ${item.task.taskId}: ${error}`);
+        const prefs = preferences.getPreferencesSync(item.context, { name: "DEFAULT" });
+        await TaskWorker.processStatusUpdate(item.task, TaskStatus.failed, prefs, item.context);
+      }
+    });
+  }
+
+  private static startWorker(item: EnqueueItem, wifiNetId: number): void {
+    const task = item.task;
+    const taskId = task.taskId;
+    const taskWorkerData = new collections.Map<string, number | string | boolean | undefined | ResumeData>();
+    taskWorkerData.set(TaskWorkerKey.keyTask, TaskWorker.taskToJsonString(task));
+    taskWorkerData.set(TaskWorkerKey.keyNotificationConfig, item.notificationConfigJsonString);
+    taskWorkerData.set(TaskWorkerKey.keyResumeDataData, item.resumeData?.data);
+    taskWorkerData.set(TaskWorkerKey.keyStartByte, item.resumeData?.requiredStartByte);
+    taskWorkerData.set(TaskWorkerKey.keyETag, item.resumeData?.eTag);
+    const requestId = BDPlugin.isMultipartUpload(task) ? allocateMultipartRequestId() : undefined;
+    taskWorkerData.set(TaskWorkerKey.keyRequestId, requestId);
+    taskWorkerData.set(TaskWorkerKey.keyWifiNetId, wifiNetId);
+    const workCommand = new WorkerCommand("startWork", BDPlugin.sendableAppContext!, taskWorkerData,
+      BDPlugin.workerShareableData);
+    const taskWorker = new worker.ThreadWorker(BDPlugin.resolveWorkerPath(task.taskType)!);
+    const running: RunningWorker = { thread: taskWorker, wifiNetId, requestId, wifiLost: false };
+    BDPlugin.runningWorkers.set(taskId, running);
+    if (item.notificationConfigJsonString !== undefined) {
+      BDPlugin.workerShareableData.notificationConfigJsonStrings.set(taskId, item.notificationConfigJsonString);
     }
-
-    const taskRequiresWifi = BDPlugin.taskRequiresWifi(task);
-    if (taskRequiresWifi) {
-      BDPlugin.taskIdsRequiringWiFi.add(task.taskId);
-    }
-
-    const networkCondition = taskRequiresWifi
-      ? workScheduler.NetworkType.NETWORK_TYPE_WIFI
-      : workScheduler.NetworkType.NETWORK_TYPE_ANY;
-
-    const workerPath = BDPlugin.resolveWorkerPath(task.taskType);
-    if (!workerPath) {
-      console.error(BDPlugin.TAG, `Unknown taskType ${task.taskType}`);
-      return false;
-    }
-
-    // const request: workScheduler.WorkInfo = {
-    //   workId: parseInt(task.taskId),
-    //   bundleName: "background_downloader",
-    //   abilityName: workerName,
-    //   networkType: networkCondition,
-    //   parameters:parameters,
-    // };
-    const taskWorker: worker.ThreadWorker = new worker.ThreadWorker(workerPath);
-    BDPlugin.runningWorkers.set(task.taskId, taskWorker);
-
     taskWorker.onerror = (err: ErrorEvent) => {
-      console.info("Worker出错了：" + err.message);
-    }
-
-    const taskIdForWorker = task.taskId;
-    taskWorker.onexit = (code: number) => {
-      BDPlugin.runningWorkers.delete(taskIdForWorker);
-      // Only clean temp file on abnormal exit; normal completion is cleaned in worker
-      if (code != 0) {
-        BDPlugin.cleanupTempFileForTask(taskIdForWorker);
+      console.error(BDPlugin.TAG, err.message);
+      if (item.requiresWiFi && BDPlugin.runningWorkers.get(taskId) === running) {
+        taskWorker.terminate();
       }
+    };
+    taskWorker.onexit = async () => {
+      if (BDPlugin.runningWorkers.get(taskId) !== running) {
+        return;
+      }
+      if (requestId !== undefined) {
+        cancelNativeMultipartUpload(requestId);
+        while (isMultipartRequestActive(requestId)) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 250));
+        }
+      }
+      await BDPlugin.taskLock.lockAsync(async () => {
+        if (BDPlugin.runningWorkers.get(taskId) === running) {
+          BDPlugin.runningWorkers.delete(taskId);
+          BDPlugin.cleanupTempFileForTask(taskId);
+          const prefs = preferences.getPreferencesSync(item.context, { name: "DEFAULT" });
+          await TaskWorker.processStatusUpdate(task, TaskStatus.failed, prefs, item.context);
+        }
+      });
     };
 
     taskWorker.onmessage = async (event: MessageEvents) => {
       const data = event.data as Record<string, ESObject>;
       const command = data["command"] as string | undefined;
-      if (!command) {
+      if (!command || BDPlugin.runningWorkers.get(taskId) !== running) {
         return;
       }
-
       try {
-        const options: preferences.Options = { name: "DEFAULT" };
-        const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext!, options);
+        const prefs = preferences.getPreferencesSync(item.context, { name: "DEFAULT" });
         switch (command) {
           case "progressUpdate": {
-            const taskJson = data["taskJson"] as string;
-            const taskFromMsg = Task.fromPlain(JSON.parse(taskJson) as Task);
-            const progress = data["progress"] as number;
-            const expectedFileSize = (data["expectedFileSize"] as number) ?? -1;
-            const downloadSpeed = (data["downloadSpeed"] as number) ?? -1.0;
-            const timeRemaining = (data["timeRemaining"] as number) ?? -1000;
-            await TaskWorker.processProgressUpdate(
-              taskFromMsg,
-              progress,
-              prefs,
-              expectedFileSize,
-              downloadSpeed,
-              timeRemaining
-            );
+            if (!running.wifiLost && !BDPlugin.workerShareableData.canceledTaskIds.has(taskId)) {
+              await TaskWorker.processProgressUpdate(task, data["progress"] as number, prefs,
+                (data["expectedFileSize"] as number) ?? -1, (data["downloadSpeed"] as number) ?? -1,
+                (data["timeRemaining"] as number) ?? -1000);
+            }
             break;
           }
-          case "statusUpdate": {
-            const taskJson = data["taskJson"] as string;
-            const taskFromMsg = Task.fromPlain(JSON.parse(taskJson) as Task);
-            const status = data["status"] as TaskStatus;
-            const exception = data["exception"] as TaskException | undefined;
-            const responseBody = data["responseBody"] as string | undefined;
-            const responseStatusCode = data["responseStatusCode"] as number | undefined;
-            await TaskWorker.processStatusUpdate(
-              taskFromMsg,
-              status,
-              prefs,
-              BDPlugin.applicationContext,
-              exception,
-              responseBody,
-              undefined,
-              responseStatusCode
-            );
-            if (BDPlugin.shouldTerminateWorker(status)) {
-              BDPlugin.terminateWorkerForTask(taskFromMsg.taskId);
-            }
+          case "statusUpdate":
+          case "wifiDeferred": {
+            await BDPlugin.taskLock.lockAsync(async () => {
+              if (BDPlugin.runningWorkers.get(taskId) !== running) {
+                return;
+              }
+              const canceled = BDPlugin.workerShareableData.canceledTaskIds.has(taskId);
+              if (command === "wifiDeferred" && item.requiresWiFi) {
+                BDPlugin.terminateWorkerForTask(taskId);
+                await TaskWorker.processStatusUpdate(task,
+                  canceled ? TaskStatus.canceled : TaskStatus.enqueued, prefs, item.context);
+                if (!canceled) {
+                  await BDPlugin.holdingQueue?.reEnqueue(item);
+                }
+                return;
+              }
+              const status = data["status"] as TaskStatus;
+              const taskJson = data["taskJson"] as string;
+              const taskFromMsg = Task.fromPlain(JSON.parse(taskJson) as Task);
+              if (BDPlugin.shouldTerminateWorker(status)) {
+                BDPlugin.terminateWorkerForTask(taskId);
+              } else if (canceled) {
+                return;
+              }
+              await TaskWorker.processStatusUpdate(taskFromMsg, status, prefs, item.context,
+                data["exception"] as TaskException | undefined, data["responseBody"] as string | undefined,
+                undefined, data["responseStatusCode"] as number | undefined);
+            });
             break;
           }
           case "reEnqueue": {
-            const taskJson = data["taskJson"] as string;
-            if (!taskJson) {
+            if (!task.isDownloadTask()) {
               break;
             }
+            const taskJson = data["taskJson"] as string;
             const taskFromMsg = Task.fromPlain(JSON.parse(taskJson) as Task);
-            const notificationConfigJsonString = data["notificationConfigJsonString"] as string | undefined;
             const resumeDataObj = data["resumeData"] as ResumeData | undefined;
-            const initialDelayMillis = (data["initialDelayMillis"] as number) ?? 0;
-            let resumeData: ResumeData | undefined = undefined;
-            if (resumeDataObj !== undefined) {
-              resumeData = new ResumeData({
-                task: taskFromMsg,
-                data: resumeDataObj.data,
-                requiredStartByte: resumeDataObj.requiredStartByte,
-                eTag: resumeDataObj.eTag
-              });
-            }
-            if (BDPlugin.applicationContext !== undefined) {
-              await BDPlugin.doEnqueue(
-                BDPlugin.applicationContext,
-                taskFromMsg,
-                notificationConfigJsonString,
-                resumeData,
-                initialDelayMillis
-              );
-            }
+            const resumeData = resumeDataObj === undefined ? undefined : new ResumeData({
+              task: taskFromMsg,
+              data: resumeDataObj.data,
+              requiredStartByte: resumeDataObj.requiredStartByte,
+              eTag: resumeDataObj.eTag
+            });
+            await BDPlugin.taskLock.lockAsync(async () => {
+              if (BDPlugin.runningWorkers.get(taskId) === running &&
+                !BDPlugin.workerShareableData.canceledTaskIds.has(taskId)) {
+                BDPlugin.terminateWorkerForTask(taskId);
+                try {
+                  BDPlugin.startWorker(new EnqueueItem(item.context, taskFromMsg,
+                    data["notificationConfigJsonString"] as string | undefined, resumeData), 0);
+                } catch (error) {
+                  await TaskWorker.processStatusUpdate(taskFromMsg, TaskStatus.failed, prefs, item.context);
+                }
+              }
+            });
             break;
           }
           default:
             console.error(BDPlugin.TAG, `Unknown worker command ${command}`);
             break;
         }
-      } catch (e) {
-        console.error(BDPlugin.TAG, `Error handling worker message ${command}: ${e}`);
+      } catch (error) {
+        console.error(BDPlugin.TAG, `Error handling worker message ${command}: ${error}`);
       }
     };
-    if (context == undefined) {
-      console.error("BDPlugin.sendableAppContext is false")
-      return false;
-    }
-    //let requireWifi = BDPlugin.requireWifi.valueOf() == 1 ? true:false;
-    let requireWifi = false;
-
-    let taskWorkerData = new collections.Map<string, number | string | boolean | undefined | ResumeData>();
-
-    taskWorkerData.set(TaskWorkerKey.keyTask, TaskWorker.taskToJsonString(task));
-    taskWorkerData.set(TaskWorkerKey.keyNotificationConfig, notificationConfigJsonString);
-    taskWorkerData.set(TaskWorkerKey.keyResumeDataData, resumeData?.data);
-    taskWorkerData.set(TaskWorkerKey.keyStartByte, resumeData?.requiredStartByte);
-    taskWorkerData.set(TaskWorkerKey.keyETag, resumeData?.eTag);
-
-    //let sendableObject:SendableObject = new SendableObject("startWork",sendableContext,taskWorkerData)
-    let workCommand = new WorkerCommand("startWork", BDPlugin.sendableAppContext!, taskWorkerData, BDPlugin.workerShareableData)
-
-    taskWorker.postMessageWithSharedSendable(workCommand);
-
-    //downloadTaskWorker.postMessageWithSharedSendable(sendableObject);
-    //.startWork(request);
-
     try {
-      const options: preferences.Options = { name: "DEFAULT" };
-      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext, options);
-      if (BDPlugin.holdingQueue?.enqueuedTaskIds?.includes(task.taskId) !== true) {
-        await TaskWorker.processStatusUpdate(
-          task,
-          TaskStatus.enqueued,
-          prefs,
-          BDPlugin.applicationContext,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined
-        );
-      }
+      taskWorker.postMessageWithSharedSendable(workCommand);
     } catch (error) {
-      console.error(BDPlugin.TAG, `Unable to start background request for taskId ${task.taskId}`, error);
-      return false;
+      BDPlugin.terminateWorkerForTask(taskId);
+      throw new Error(error instanceof Error ? error.message : `${error}`);
     }
-
-    NotificationService.registerEnqueue(
-      new EnqueueItem(context, task, notificationConfigJsonString, resumeData),
-      true
-    );
-
-    BDPlugin.prefsLock.lockAsync(() => {
-      const options: preferences.Options = { name: "DEFAULT" };
-      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext, options);
-      console.error(BDPlugin.TAG, `Storing task with id ${task.taskId} to prefs`);
-      const tasksMap = getTaskMap(prefs);
-      console.error(BDPlugin.TAG, `Loaded tasks map with ${tasksMap.size} entries`);
-      tasksMap.set(task.taskId, task);
-      // Store as plain object for compatibility with existing reads
-      const serializedTasks: Record<string, string> = {};
-      tasksMap.forEach((value, key) => {
-        console.error("Storing task id in prefs:" + key + " value:"+value);
-        serializedTasks[key] = TaskWorker.taskToJsonString(value);
-      });
-      prefs.putSync(BDPlugin.keyTasksMap, JSON.stringify(serializedTasks));
-      prefs.flushSync();
-    });
-
-    return true;
   }
 
   public static applicationContext?: common.ApplicationContext;
@@ -395,6 +497,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
   private prefs?: dataPreferences.Preferences;
   private channel?: MethodChannel
   static backgroundChannel?: MethodChannel
+  private engineBackgroundChannel?: MethodChannel;
   //private applicationContext?: common.ApplicationContext;
   // scope?: CoroutineScope
   private binaryMessenger?: BinaryMessenger
@@ -402,12 +505,14 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
 
   onAttachedToEngine(binding: FlutterPluginBinding): void {
     console.error("attach to engine");
-    //context = ctx //move to onAttachedToAbility
+    BDPlugin.setApplicationContext(binding.getApplicationContext().getApplicationContext());
 
 
     this.binaryMessenger = binding.getBinaryMessenger()
-    BDPlugin.backgroundChannel =
+    this.engineBackgroundChannel =
       new MethodChannel(binding.getBinaryMessenger(), "com.bbflight.background_downloader.background");
+    BDPlugin.attachedBackgroundChannels.add(this.engineBackgroundChannel);
+    BDPlugin.backgroundChannel = this.engineBackgroundChannel;
     if (BDPlugin.firstBackgroundChannel == undefined) {
       BDPlugin.firstBackgroundChannel = BDPlugin.backgroundChannel;
     }
@@ -436,15 +541,19 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     this.channel?.setMethodCallHandler(undefined);
     this.channel = undefined;
 
-    BDPlugin.bgChannelByTaskId = new Map(
-      Array.from(BDPlugin.bgChannelByTaskId).filter(entry => entry[1] !== BDPlugin.backgroundChannel)
-    );
-
-    if (BDPlugin.firstBackgroundChannel == BDPlugin.backgroundChannel) {
-      BDPlugin.firstBackgroundChannel = undefined;
+    if (this.engineBackgroundChannel !== undefined) {
+      BDPlugin.attachedBackgroundChannels.delete(this.engineBackgroundChannel);
+      BDPlugin.resumedBackgroundChannels.delete(this.engineBackgroundChannel);
+      BDPlugin.rebindDetachedTaskChannels(Array.from(BDPlugin.resumedBackgroundChannels)[0],
+        this.engineBackgroundChannel);
     }
-
-    BDPlugin.backgroundChannel = undefined;
+    if (BDPlugin.firstBackgroundChannel === this.engineBackgroundChannel) {
+      BDPlugin.firstBackgroundChannel = Array.from(BDPlugin.attachedBackgroundChannels)[0];
+    }
+    if (BDPlugin.backgroundChannel === this.engineBackgroundChannel) {
+      BDPlugin.backgroundChannel = BDPlugin.firstBackgroundChannel;
+    }
+    this.engineBackgroundChannel = undefined;
     this.binaryMessenger = undefined;
   }
 
@@ -476,6 +585,30 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
         break;
 
 
+      case 'popResumeData':
+        await this.popUndeliveredData(BDPlugin.keyResumeDataMap, result);
+        break;
+      case 'popStatusUpdates':
+        if (this.engineBackgroundChannel !== undefined &&
+          BDPlugin.attachedBackgroundChannels.has(this.engineBackgroundChannel)) {
+          BDPlugin.resumedBackgroundChannels.add(this.engineBackgroundChannel);
+          BDPlugin.rebindDetachedTaskChannels(this.engineBackgroundChannel);
+        }
+        await this.popUndeliveredData(BDPlugin.keyStatusUpdateMap, result);
+        break;
+      case 'popProgressUpdates':
+        await this.popUndeliveredData(BDPlugin.keyProgressUpdateMap, result);
+        // Dart calls this last when resuming with its callbacks registered.
+        try {
+          await BDPlugin.taskLock.lockAsync(async () => {
+            const context = BDPlugin.applicationContext!;
+            const prefs = preferences.getPreferencesSync(context, { name: "DEFAULT" });
+            await BDPlugin.restoreWifiUploads(prefs, context, this.engineBackgroundChannel);
+          });
+        } catch (error) {
+          console.warn(BDPlugin.TAG, "Could not restore pending Wi-Fi uploads", error);
+        }
+        break;
       default:
         result.notImplemented();
         break;
@@ -483,23 +616,37 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
   }
 
 
+  private async popUndeliveredData(key: string, result: MethodResult): Promise<void> {
+    try {
+      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext, { name: "DEFAULT" });
+      const data = await BDPlugin.prefsLock.lockAsync<string>(() => {
+        const stored = prefs.getSync(key, "{}") as string;
+        prefs.deleteSync(key);
+        prefs.flushSync();
+        return stored;
+      });
+      result.success(data);
+    } catch (error) {
+      console.error(BDPlugin.TAG, `Could not read undelivered updates: ${error}`);
+      result.success("{}");
+    }
+  }
+
   getUniqueClassName(): string {
     return "BDPlugin"
   }
 
   onAttachedToAbility(binding: AbilityPluginBinding) {
-    console.error("enter onAttachedToAbility");
-    //handleIntent(binding.activity.intent)
-    const abilityContext = binding.getAbility().context;
-    BDPlugin.applicationContext = abilityContext.getApplicationContext();
-    BDPlugin.sendableAppContext = sendableContextManager.convertFromContext(BDPlugin.applicationContext!);
-    console.error("successful onAttachedToAbility");
+    BDPlugin.setApplicationContext(binding.getAbility().context.getApplicationContext());
+  }
 
-    let options: preferences.Options = { name: 'DEFAULT' };
-    let prefs = preferences.getPreferencesSync(BDPlugin.applicationContext, options);
-    BDPlugin.requireWifi = (prefs.getSync('keyRequireWiFi', 0) as RequireWiFi) ?? (0 as RequireWiFi);
-    console.error("attach to engine successfully");
-
+  private static setApplicationContext(context: common.ApplicationContext): void {
+    if (BDPlugin.sendableAppContext === undefined) {
+      BDPlugin.applicationContext = context;
+      BDPlugin.sendableAppContext = sendableContextManager.convertFromContext(context);
+      const prefs = preferences.getPreferencesSync(context, { name: "DEFAULT" });
+      BDPlugin.requireWifi = prefs.getSync("keyRequireWiFi", 0) as RequireWiFi;
+    }
   }
 
   onDetachedFromAbility() {
@@ -578,225 +725,174 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
       });
     }
 
-    const bgChannel = BDPlugin.methodbackgroundChannel(this);
-    if (bgChannel !== undefined) {
-      BDPlugin.bgChannelByTaskId.set(task.taskId, bgChannel);
-    } else {
-      console.error(BDPlugin.TAG, `Could not find backgroundChannel for taskId ${task.taskId}`);
-    }
-
-    if (BDPlugin.holdingQueue == undefined) {
-      const success = await BDPlugin.doEnqueue(
-        applicationContext,
-        task,
-        notificationConfigJsonString,
-        resumeData,
-        0,
-      );
-      result.success(success);
-      return;
-    }
-
     try {
-      const validateUrl = decodeURIComponent(task.url);
-      if (!validateUrl) {
-        console.error(BDPlugin.TAG, `Invalid URL for taskId ${task.taskId}`);
-        result.success(false);
-        return;
-      }
-    } catch (e) {
-      console.error(BDPlugin.TAG, `Malformed or undecodable URL for taskId ${task.taskId}`);
+      result.success(await BDPlugin.doEnqueue(applicationContext, task, notificationConfigJsonString, resumeData,
+        this.engineBackgroundChannel));
+    } catch (error) {
+      console.error(BDPlugin.TAG, `Could not enqueue ${task.taskId}: ${error}`);
       result.success(false);
-      return;
     }
-
-    await BDPlugin.holdingQueue.add(
-      new EnqueueItem(
-        applicationContext,
-        task,
-        notificationConfigJsonString,
-        resumeData,
-      ),
-    );
-
-    const options: preferences.Options = { name: 'DEFAULT' };
-    const prefs = preferences.getPreferencesSync(applicationContext, options);
-    await TaskWorker.processStatusUpdate(task, TaskStatus.enqueued, prefs, applicationContext);
-    result.success(true);
   }
 
-  /**
-   * Configure the holding queue
-   */
   private methodConfigHoldingQueue(call: MethodCall, result: MethodResult) {
-    let args: Array<ESObject> = call.args as Array<ESObject>
-    if (args.length == 0) { // deactivate the holding queue
+    const args = call.args as Array<number>;
+    BDPlugin.holdingQueueConfigured = args.length !== 0;
+    if (args.length === 0 && !BDPlugin.holdingQueue?.enqueuedTaskIds.length) {
       BDPlugin.holdingQueue = undefined;
     } else {
       BDPlugin.holdingQueue = BDPlugin.holdingQueue ?? new HoldingQueue();
-      BDPlugin.holdingQueue.maxConcurrent = args[0] as number;
-      BDPlugin.holdingQueue.maxConcurrentByHost = args[1] as number;
-      BDPlugin.holdingQueue.maxConcurrentByGroup = args[2] as number
+      BDPlugin.holdingQueue.maxConcurrent = args[0] ?? (1 << 20);
+      BDPlugin.holdingQueue.maxConcurrentByHost = args[1] ?? (1 << 20);
+      BDPlugin.holdingQueue.maxConcurrentByGroup = args[2] ?? (1 << 20);
+      BDPlugin.holdingQueue.advanceQueue();
     }
     result.success({});
   }
 
-  /**
-   * Cancel queued tasks with given ids (does not stop already running ones)
-   */
-  private async methodCancelTasksWithIds(call: MethodCall, result: MethodResult) {
-    const taskIds = call.args as Array<string>;
+  private async methodCancelTasksWithIds(call: MethodCall, result: MethodResult): Promise<void> {
     try {
-      console.error(BDPlugin.TAG, `cancelTasksWithIds start: ${taskIds.join(",")}`);
-      if (BDPlugin.holdingQueue) {
-        await BDPlugin.holdingQueue.stateMutex.lockAsync(async () => {
-          taskIds.forEach((id) => {
-            const idx = BDPlugin.holdingQueue!.enqueuedTaskIds.indexOf(id);
-            if (idx >= 0) {
-              BDPlugin.holdingQueue!.enqueuedTaskIds.splice(idx, 1);
-              console.error(BDPlugin.TAG, `Removed ${id} from holdingQueue`);
-            }
-          });
-        });
-      }
-      // terminate running workers and delete temp files
-      taskIds.forEach((id) => {
-        const w = BDPlugin.runningWorkers.get(id);
-        if (w) {
-          console.error(BDPlugin.TAG, `Terminating worker for ${id}`);
-          try {
-            w.postMessage({ command: "cancelWork" });
-            console.error(BDPlugin.TAG, `Sent cancelWork to worker for ${id}`);
-          } catch (_) {}
-          try {
-            w.terminate();
-            console.error(BDPlugin.TAG, `Terminated worker for ${id} successfully`);
-          } catch (_) {}
-          BDPlugin.runningWorkers.delete(id);
-          console.error(BDPlugin.TAG, `Terminated worker for ${id}`);
-        }
-        console.error(BDPlugin.TAG, `Cleanup temp file for ${id}`);
-        BDPlugin.cleanupTempFileForTask(id);
-        console.error(BDPlugin.TAG, `Marked ${id} as canceled`);
-      });
-      // emit canceled status for matching tasks from persistent storage
-      const options: preferences.Options = { name: 'DEFAULT' };
-      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext!, options);
-      console.error(BDPlugin.TAG, `Obtained prefs for cancelTasksWithIds`);
-      let tasksMap: Map<string, Task>;
-      try {
-        tasksMap = getTaskMap(prefs);
-        console.error(BDPlugin.TAG, `Loaded tasks map with ${tasksMap.size} entries`);
-      } catch (mapErr) {
-        console.error(BDPlugin.TAG, `getTaskMap failed while canceling ${taskIds}: ${mapErr}`);
-        result.success(false);
-        return;
-      }
-      // Ensure TaskWorker has a shareable ref for cancellation updates
-      for (const id of taskIds) {
-        const task = tasksMap.get(id);
-        if (task) {
-          console.error(BDPlugin.TAG, `Posting canceled status for ${id}`);
-          await TaskWorker.processStatusUpdate(
-            task,
-            TaskStatus.canceled,
-            prefs,
-            BDPlugin.applicationContext,
-            undefined,
-            undefined,
-            undefined,
-            undefined
-          );
-        } else {
-          console.error(BDPlugin.TAG, `No task found in prefs for ${id}, skipping status update`);
-        }
-      }
-      console.error(BDPlugin.TAG, `cancelTasksWithIds completed ok`);
+      await BDPlugin.cancelTasks(call.args as string[]);
       result.success(true);
-    } catch (e) {
-      console.error(BDPlugin.TAG, `Failed to cancel tasks ${taskIds}: ${e}`);
+    } catch (error) {
+      console.error(BDPlugin.TAG, `Could not cancel tasks: ${error}`);
       result.success(false);
     }
   }
 
-  /**
-   * Cancel and remove all tasks in the given group from holdingQueue and running workers.
-   * Returns number of tasks affected.
-   */
-  private async methodReset(call: MethodCall, result: MethodResult) {
-    const group = call.args as string;
-    let counter = 0;
+  private async methodReset(call: MethodCall, result: MethodResult): Promise<void> {
     try {
-      const options: preferences.Options = { name: 'DEFAULT' };
-      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext!, options);
-      const tasksMap = getTaskMap(prefs);
-
-      // remove queued tasks in holdingQueue
-      if (BDPlugin.holdingQueue) {
-        await BDPlugin.holdingQueue.stateMutex.lockAsync(async () => {
-          const enqueued = [...BDPlugin.holdingQueue!.enqueuedTaskIds];
-          enqueued.forEach((id) => {
-            const task = tasksMap.get(id);
-            if (task && task.group === group) {
-              const idx = BDPlugin.holdingQueue!.enqueuedTaskIds.indexOf(id);
-              if (idx >= 0) {
-                BDPlugin.holdingQueue!.enqueuedTaskIds.splice(idx, 1);
-                counter++;
-              }
-              BDPlugin.workerShareableData.canceledTaskIds.add(id);
-              BDPlugin.workerShareableData.cancelUpdateSentForTaskId.delete(id);
-            }
-          });
-        });
-      }
-
-      // cancel running workers in this group
-      BDPlugin.runningWorkers.forEach((w, id) => {
-        const task = tasksMap.get(id);
-        if (task && task.group === group) {
-          try {
-            w.terminate();
-          } catch (_) {
-          }
-          BDPlugin.runningWorkers.delete(id);
-          counter++;
-          BDPlugin.workerShareableData.canceledTaskIds.add(id);
-          BDPlugin.workerShareableData.cancelUpdateSentForTaskId.delete(id);
-          TaskWorker.processStatusUpdate(
-            task,
-            TaskStatus.canceled,
-            prefs,
-            BDPlugin.applicationContext,
-            undefined,
-            undefined,
-            undefined,
-            undefined
-          );
-        }
-      });
-
-      console.error(BDPlugin.TAG, `methodReset removed ${counter} tasks in group ${group}`);
-      result.success(counter);
-    } catch (e) {
-      console.error(BDPlugin.TAG, `Failed to reset group ${group}: ${e}`);
+      result.success(await BDPlugin.cancelTasks(undefined, call.args as string));
+    } catch (error) {
+      console.error(BDPlugin.TAG, `Could not reset task group: ${error}`);
       result.success(0);
     }
   }
 
-  private scope?: taskpool.SequenceRunner;
+  private static async cancelTasks(taskIds?: string[], group?: string): Promise<number> {
+    return BDPlugin.taskLock.lockAsync<number>(async () => {
+      const context = BDPlugin.applicationContext!;
+      const prefs = preferences.getPreferencesSync(context, { name: "DEFAULT" });
+      const tasks = getTaskMap(prefs);
+      const activeIds = BDPlugin.unfinishedTaskIds(prefs, tasks);
+      const toCancel: Task[] = [];
+      for (const id of activeIds) {
+        const task = tasks.get(id);
+        if (task && (taskIds === undefined || taskIds.includes(id)) && (group === undefined || task.group === group) &&
+          !BDPlugin.workerShareableData.canceledTaskIds.has(id)) {
+          toCancel.push(task);
+        }
+      }
+      if (toCancel.length === 0) {
+        return 0;
+      }
+      // A killed worker may never report canceled. Reject a later enqueue of that same task instance.
+      await BDPlugin.prefsLock.lockAsync(() => {
+        const canceled = BDPlugin.getCanceledTaskInstances(prefs);
+        const uploads = BDPlugin.getWifiUploads(prefs);
+        for (const task of toCancel) {
+          canceled[BDPlugin.taskInstanceKey(task)] = true;
+          uploads[task.taskId] = undefined;
+        }
+        prefs.putSync(BDPlugin.keyCanceledTaskInstances, JSON.stringify(canceled));
+        prefs.putSync(BDPlugin.keyWifiUploads, JSON.stringify(uploads));
+        prefs.flushSync();
+      });
+      await BDPlugin.workerShareableData.withLock(() => {
+        toCancel.forEach((task) => BDPlugin.workerShareableData.canceledTaskIds.add(task.taskId));
+      });
+      for (const task of toCancel) {
+        const id = task.taskId;
+        const running = BDPlugin.runningWorkers.get(id);
+        if (running !== undefined) {
+          try {
+            running.thread.postMessage({ command: "cancelWork" });
+          } catch (error) {
+            console.warn(BDPlugin.TAG, `Could not send cancelWork to ${id}: ${error}`);
+          }
+        }
+        if (running?.requestId !== undefined) {
+          cancelNativeMultipartUpload(running.requestId);
+        }
+        if (running?.requestId === undefined) {
+          BDPlugin.terminateWorkerForTask(id);
+          BDPlugin.cleanupTempFileForTask(id);
+          await TaskWorker.processStatusUpdate(task, TaskStatus.canceled, prefs, context);
+        }
+      }
+      return toCancel.length;
+    });
+  }
+
+  private static taskInstanceKey(task: Task): string {
+    return JSON.stringify([task.taskId, task.group, task.creationTime.toString()]);
+  }
+
+  private static getCanceledTaskInstances(prefs: preferences.Preferences): Record<string, boolean> {
+    return JSON.parse(prefs.getSync(BDPlugin.keyCanceledTaskInstances, "{}") as string) as Record<string, boolean>;
+  }
+
+  private static getWifiUploads(prefs: preferences.Preferences): Record<string, string | undefined> {
+    return JSON.parse(prefs.getSync(BDPlugin.keyWifiUploads, "{}") as string) as Record<string, string | undefined>;
+  }
+
+  private static unfinishedTaskIds(prefs: preferences.Preferences, tasks: Map<string, Task>): Set<string> {
+    const ids = new Set<string>(BDPlugin.holdingQueue?.enqueuedTaskIds ?? []);
+    BDPlugin.runningWorkers.forEach((_running, id) => ids.add(id));
+    for (const id of Object.keys(BDPlugin.getWifiUploads(prefs))) {
+      const task = tasks.get(id);
+      if (task !== undefined && BDPlugin.isMultipartUpload(task)) {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }
+
+  static removeWifiUpload(prefs: preferences.Preferences, taskId: string): boolean {
+    const uploads = BDPlugin.getWifiUploads(prefs);
+    if (uploads[taskId] === undefined) {
+      return false;
+    }
+    uploads[taskId] = undefined;
+    prefs.putSync(BDPlugin.keyWifiUploads, JSON.stringify(uploads));
+    return true;
+  }
+
+  static isTaskActive(taskId: string): boolean {
+    return BDPlugin.runningWorkers.has(taskId) || BDPlugin.holdingQueue?.enqueuedTaskIds.includes(taskId) === true;
+  }
+
+  private static rebindDetachedTaskChannels(channel?: MethodChannel, previousOwner?: MethodChannel): void {
+    if (channel === undefined || !BDPlugin.attachedBackgroundChannels.has(channel)) {
+      return;
+    }
+    BDPlugin.bgChannelByTaskId.forEach((owner, id) => {
+      if ((previousOwner === undefined || owner === previousOwner) &&
+        !BDPlugin.attachedBackgroundChannels.has(owner) && BDPlugin.isTaskActive(id)) {
+        BDPlugin.bgChannelByTaskId.set(id, channel);
+      }
+    });
+  }
 
   static methodbackgroundChannel(
     plugin: BDPlugin | undefined = undefined,
     taskId: string = "bgd_non_existent_id"
   ): MethodChannel | undefined {
-    return BDPlugin.backgroundChannel
-      ?? BDPlugin.bgChannelByTaskId.get(taskId)
+    const taskChannel = BDPlugin.bgChannelByTaskId.get(taskId);
+    if (taskChannel !== undefined) {
+      return BDPlugin.attachedBackgroundChannels.has(taskChannel) ? taskChannel : undefined;
+    }
+    return plugin?.engineBackgroundChannel
+      ?? BDPlugin.backgroundChannel
       ?? BDPlugin.firstBackgroundChannel;
   }
 
   static taskRequiresWifi(task: Task): boolean {
     return (BDPlugin.requireWifi == RequireWiFi.forAllTasks ||
       (BDPlugin.requireWifi == RequireWiFi.asSetByTask && task.requiresWiFi))
+  }
+
+  private static isMultipartUpload(task: Task): boolean {
+    return task.isUploadTask() && task.post?.toLowerCase() !== "binary";
   }
 
   private static resolveWorkerPath(taskType: string): string | undefined {
@@ -830,11 +926,11 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     if (!worker) {
       return;
     }
+    BDPlugin.runningWorkers.delete(taskId);
     try {
-      worker.terminate();
+      worker.thread.terminate();
     } catch (_) {
     }
-    BDPlugin.runningWorkers.delete(taskId);
   }
 
   private static cleanupTempFileForTask(taskId: string) {
@@ -967,33 +1063,8 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
 
     BDPlugin.latestPluginInstance = this;
 
-    if (!BDPlugin.sendableAppContext) {
-      console.error("sendableAppContext is error");
-      return
-    }
-    try {
-      const tasksPlain = JSON.parse(taskListJsonString) as Task[];
-      const tasks = tasksPlain.map((t) => Task.fromPlain(t as Task));
-      const notifConfigs = JSON.parse(notificationConfigListJsonString) as Array<NotificationConfig | undefined>;
-      console.error(BDPlugin.TAG, `methodEnqueueAll: parsed ${tasks.length} tasks, ${notifConfigs?.length ?? 0} configs`);
-      const bgChannel = BDPlugin.methodbackgroundChannel(this);
-      if (bgChannel !== undefined) {
-        tasks.forEach((task) => {
-          BDPlugin.bgChannelByTaskId.set(task.taskId, bgChannel);
-        });
-      } else {
-        tasks.forEach((task) => {
-          console.error(BDPlugin.TAG, `Could not find backgroundChannel for taskId ${task.taskId}`);
-        });
-      }
-      if (notifConfigs && notifConfigs.length !== tasks.length) {
-        console.error(BDPlugin.TAG, `methodEnqueueAll: tasks and configs length mismatch (${tasks.length} vs ${notifConfigs.length})`);
-      }
-    } catch (e) {
-      console.error(BDPlugin.TAG, `methodEnqueueAll: failed to parse tasks/configs: ${e}`);
-    }
-
-    let results = await methodEnqueueAll_task(taskListJsonString, notificationConfigListJsonString);
+    let results = await methodEnqueueAll_task(taskListJsonString, notificationConfigListJsonString,
+      this.engineBackgroundChannel);
     result.success(results);
 
     // const task = new taskpool.Task(
@@ -1018,34 +1089,25 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
    * Returns JSON strings for all unfinished tasks, optionally filtered by group.
    */
   private async methodAllTasks(call: MethodCall, result: MethodResult) {
-    const group = call.args as string | undefined;
-    const tasksAsJson: Array<string> = [];
+    const group = (call.args as string | null | undefined) ?? undefined;
     try {
-      const options: preferences.Options = { name: 'DEFAULT' };
-      const prefs = preferences.getPreferencesSync(BDPlugin.applicationContext!, options);
-      const tasksMap = getTaskMap(prefs);
-      // include enqueued (holdingQueue) tasks
-      if (BDPlugin.holdingQueue) {
-        await BDPlugin.holdingQueue.stateMutex.lockAsync(async () => {
-          BDPlugin.holdingQueue!.enqueuedTaskIds.forEach((id) => {
-            const task = tasksMap.get(id);
-            if (task && (group === undefined || task.group === group)) {
-              tasksAsJson.push(TaskWorker.taskToJsonString(task));
-            }
-          });
+      const tasksAsJson = await BDPlugin.taskLock.lockAsync<string[]>(() => {
+        const context = BDPlugin.applicationContext!;
+        const prefs = preferences.getPreferencesSync(context, { name: "DEFAULT" });
+        const tasks = getTaskMap(prefs);
+        const ids = BDPlugin.unfinishedTaskIds(prefs, tasks);
+        const result: string[] = [];
+        ids.forEach((id) => {
+          const task = tasks.get(id);
+          if (task !== undefined && (group === undefined || task.group === group)) {
+            result.push(TaskWorker.taskToJsonString(task));
+          }
         });
-      }
-      // include running workers
-      BDPlugin.runningWorkers.forEach((_worker, id) => {
-        const task = tasksMap.get(id);
-        if (task && (group === undefined || task.group === group)) {
-          tasksAsJson.push(TaskWorker.taskToJsonString(task));
-        }
+        return result;
       });
-      console.error(BDPlugin.TAG, `Returning ${tasksAsJson.length} unfinished tasks in group ${group ?? 'ALL'}`);
       result.success(tasksAsJson);
-    } catch (e) {
-      console.error(BDPlugin.TAG, `methodAllTasks failed: ${e}`);
+    } catch (error) {
+      console.error(BDPlugin.TAG, `methodAllTasks failed: ${error}`);
       result.success([]);
     }
   }

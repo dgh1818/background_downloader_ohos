@@ -1,9 +1,7 @@
 import { common } from "@kit.AbilityKit";
 import BDPlugin from "./BDPlugin";
-import { ExceptionType, ResumeData, Task, TaskException, TaskStatus } from "./Models";
-//import { TaskWorker } from "./TaskWorker";
-import { preferences } from "@kit.ArkData";
-import { ArkTSUtils, Queue } from "@kit.ArkTS";
+import { ResumeData, Task } from "./Models";
+import { ArkTSUtils } from "@kit.ArkTS";
 import { NotificationService } from "./Notifications";
 
 /**
@@ -71,7 +69,7 @@ export class HoldingQueue {
     this.advanceQueue();
   }
 
-  private advanceQueue() {
+  public advanceQueue() {
     // Kick off or continue the single consumer loop, similar to Android's processSignal
     this.processQueue();
 
@@ -143,7 +141,8 @@ export class HoldingQueue {
         break;
       }
       try {
-        await item.enqueue(0);
+        await BDPlugin.startQueuedTask(item);
+        await sleep(20);
       } catch (error) {
         console.error(BDPlugin.TAG, "Failed to enqueue task", error);
         await this.handleTaskFinished(item.task);
@@ -159,11 +158,19 @@ export class HoldingQueue {
 
       const mustWait: EnqueueItem[] = [];
       let candidate: EnqueueItem | undefined;
+      let wifiNetId: number | undefined;
 
       while (this.queue.length > 0) {
         const next = this.queue.shift();
         if (!next) {
           break;
+        }
+        if (next.requiresWiFi) {
+          wifiNetId = wifiNetId ?? BDPlugin.defaultWifiNetId();
+          if (wifiNetId === 0 || next.retryAfter > Date.now()) {
+            mustWait.push(next);
+            continue;
+          }
         }
         const host = next.task.host() ?? "";
         const group = next.task.group ?? "";
@@ -193,13 +200,30 @@ export class HoldingQueue {
     this.queue.sort((a, b) => a.compareTo(b));
   }
 
-  private async handleTaskFinished(task: Task): Promise<void> {
+  public async reEnqueue(item: EnqueueItem): Promise<void> {
+    await this.handleTaskFinished(item.task, item);
+  }
+
+  private async handleTaskFinished(task: Task, item?: EnqueueItem): Promise<void> {
     await this.stateMutex.lockAsync<void>(async () => {
-      const host = this.hostByTaskId.get(task.taskId) ?? task.host() ?? "";
+      const host = this.hostByTaskId.get(task.taskId);
+      if (item !== undefined) {
+        if (host === undefined) {
+          return;
+        }
+        item.retryAfter = Date.now() + 1000;
+        this.queue.push(item);
+        this.sortQueue();
+      } else {
+        this.queue = this.queue.filter((queued) => queued.task.taskId !== task.taskId);
+      }
       this.hostByTaskId.delete(task.taskId);
       const enqueuedIndex = this.enqueuedTaskIds.indexOf(task.taskId);
-      if (enqueuedIndex >= 0) {
+      if (item === undefined && enqueuedIndex >= 0) {
         this.enqueuedTaskIds.splice(enqueuedIndex, 1);
+      }
+      if (host === undefined) {
+        return;
       }
       const group = task.group ?? "";
       this.concurrent = Math.max(0, this.concurrent - 1);
@@ -246,6 +270,8 @@ export class EnqueueItem {
   notificationConfigJsonString?: string;
   resumeData?: ResumeData;
   created: Date;
+  requiresWiFi = false;
+  retryAfter = 0;
 
   constructor(
     context: common.ApplicationContext,
@@ -261,58 +287,6 @@ export class EnqueueItem {
     this.created = created;
   }
 
-
-  /**
-   * Execute the re-enqueue after an appropriate delay
-   * @param afterDelayMillis minimal延迟（ms）
-   */
-  public async enqueue(afterDelayMillis: number = 1000): Promise<void> {
-
-    const timeSinceCreatedMillis = Date.now() - this.created.getTime();
-    if (timeSinceCreatedMillis < afterDelayMillis) {
-      await sleep(afterDelayMillis - timeSinceCreatedMillis);
-    }
-
-    // 假定 BDPlugin.doEnqueue 在 arkts 中也是个 async 函数并返回 boolean
-    const success = await BDPlugin.doEnqueue(
-      this.context,
-      this.task,
-      this.notificationConfigJsonString,
-      this.resumeData,
-      afterDelayMillis,
-    );
-
-    if (!success) {
-      console.warn(BDPlugin.TAG,
-        `Delayed or retried enqueue failed for taskId ${this.task.taskId}`
-      );
-
-      // 按原 Kotlin 逻辑调用 TaskWorker.processStatusUpdate
-      // 这里假定 TaskWorker.processStatusUpdate 在 ArkTS 中也存在并接受类似参数
-
-      let options: preferences.Options = { name: 'DEFAULT' };
-      let defaultPref = preferences.getPreferencesSync(this.context, options);
-      //(BDPlugin.applicationContext!, options);
-
-      // TaskWorker.processStatusUpdate(
-      //   this.task,
-      //   TaskStatus.failed, // 假定 TaskStatus 在 arkts 中有对应值
-      //   defaultPref, // 占位
-      //   this.context,
-      //   new TaskException(ExceptionType.general, undefined, "Delayed or retried enqueue failed")
-      // ); //需要改成后台
-
-      // 如果有持有队列，通知其任务完成（占位调用）
-      if (BDPlugin.holdingQueue) {
-        HoldingQueue.taskFinished(this.task);
-
-      }
-
-      NotificationService.registerEnqueue(this, false);
-
-    }
-    await sleep(20);
-  }
 
   /**
    * 比较函数：先按 priority，随后按 creationTime

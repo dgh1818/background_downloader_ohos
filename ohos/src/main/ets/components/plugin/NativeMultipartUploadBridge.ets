@@ -1,6 +1,8 @@
 import backgroundDownloaderUpload from 'libbackground_downloader_upload.so';
 
 export interface NativeMultipartUploadRequestArgs {
+  requestId: number;
+  wifiNetId: number;
   method: string;
   url: string;
   headersJson: string;
@@ -16,10 +18,6 @@ export interface NativeMultipartUploadRequestArgs {
   keyPassword: string;
   connectTimeoutMs: number;
   readTimeoutMs: number;
-}
-
-interface NativeMultipartUploadRequest extends NativeMultipartUploadRequestArgs {
-  requestId: number;
 }
 
 export interface NativeMultipartUploadEvent {
@@ -59,43 +57,26 @@ export interface NativeMultipartUploadOperation {
 }
 
 interface NativeMultipartUploadModule {
-  libraryVersion(): number;
-  sendMultipartRequestAsync(request: NativeMultipartUploadRequest, onEvent: (event: NativeMultipartUploadEvent) => void): number;
+  allocateMultipartRequestId(): number;
+  isMultipartRequestActive(requestId: number): boolean;
+  sendMultipartRequestAsync(request: NativeMultipartUploadRequestArgs, onEvent: (event: NativeMultipartUploadEvent) => void): number;
   cancelMultipartRequest(requestId: number): number;
 }
 
 const nativeModule = backgroundDownloaderUpload as NativeMultipartUploadModule;
-let nextNativeMultipartRequestId = 1;
+export function allocateMultipartRequestId(): number {
+  return nativeModule.allocateMultipartRequestId();
+}
 
-function createNextRequestId(): number {
-  const currentRequestId = nextNativeMultipartRequestId;
-  nextNativeMultipartRequestId += 1;
-  return currentRequestId;
+export function isMultipartRequestActive(requestId: number): boolean {
+  return nativeModule.isMultipartRequestActive(requestId);
 }
 
 export function startNativeMultipartUpload(
   requestArgs: NativeMultipartUploadRequestArgs,
   onProgress: (info: NativeMultipartUploadProgressInfo) => void,
 ): NativeMultipartUploadOperation {
-  const requestId = createNextRequestId();
-  const request: NativeMultipartUploadRequest = {
-    requestId,
-    method: requestArgs.method,
-    url: requestArgs.url,
-    headersJson: requestArgs.headersJson,
-    fieldsJson: requestArgs.fieldsJson,
-    fileFieldNamesJson: requestArgs.fileFieldNamesJson,
-    filePathsJson: requestArgs.filePathsJson,
-    fileNamesJson: requestArgs.fileNamesJson,
-    fileContentTypesJson: requestArgs.fileContentTypesJson,
-    caBundlePath: requestArgs.caBundlePath,
-    certPath: requestArgs.certPath,
-    keyPath: requestArgs.keyPath,
-    certType: requestArgs.certType,
-    keyPassword: requestArgs.keyPassword,
-    connectTimeoutMs: requestArgs.connectTimeoutMs,
-    readTimeoutMs: requestArgs.readTimeoutMs,
-  };
+  const requestId = requestArgs.requestId;
 
   let settled = false;
   let resolveCompletion: (response: NativeMultipartUploadResponse) => void = () => {};
@@ -105,7 +86,7 @@ export function startNativeMultipartUpload(
     rejectCompletion = reject;
   });
 
-  const dispatchStatus = nativeModule.sendMultipartRequestAsync(request, (event: NativeMultipartUploadEvent) => {
+  const dispatchStatus = nativeModule.sendMultipartRequestAsync(requestArgs, (event: NativeMultipartUploadEvent) => {
     if (event.requestId !== requestId || settled) {
       return;
     }

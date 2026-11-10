@@ -146,9 +146,11 @@ export class QueueService {
         if (elapsed < QueueService.minTaskIdDeletionDelay) {
           await sleep(QueueService.minTaskIdDeletionDelay - elapsed);
         }
-        BDPlugin.flutterEngineByTaskId.delete(pending.taskId);
-        BDPlugin.bgChannelByTaskId.delete(pending.taskId);
-        BDPlugin.workerShareableData.localResumeData.delete(pending.taskId);
+        if (!BDPlugin.isTaskActive(pending.taskId)) {
+          BDPlugin.flutterEngineByTaskId.delete(pending.taskId);
+          BDPlugin.bgChannelByTaskId.delete(pending.taskId);
+          BDPlugin.workerShareableData.localResumeData.delete(pending.taskId);
+        }
       } catch (error) {
         console.error(TAG, 'Error cleaning up task id', error);
       } finally {
@@ -158,8 +160,7 @@ export class QueueService {
   }
 
   private static async dispatchBackgroundPost(bgPost: BackgroundPost): Promise<void> {
-    const channel = BDPlugin.methodbackgroundChannel(BDPlugin.latestPluginInstance, bgPost.task.taskId)
-      ?? BDPlugin.firstBackgroundChannel;
+    const channel = BDPlugin.methodbackgroundChannel(BDPlugin.latestPluginInstance, bgPost.task.taskId);
     if (!channel) {
       console.info(TaskWorker.TAG, `Could not post ${bgPost.method} to background channel`);
       if (bgPost.onFail) {

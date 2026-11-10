@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -14,11 +16,13 @@
 #include <js_native_api.h>
 #include <napi/native_api.h>
 
+#include <arpa/inet.h>
 #include <curl/curl.h>
+#include <network/netmanager/net_connection.h>
 
 namespace {
 
-constexpr int32_t kLibraryVersion = 1;
+constexpr int32_t kLibraryVersion = 2;
 
 constexpr int32_t kDispatchOk = 0;
 constexpr int32_t kDispatchInvalidArgument = 1;
@@ -68,6 +72,10 @@ struct MultipartUploadTask {
   std::string key_password;
   int32_t connect_timeout_ms = 0;
   int32_t read_timeout_ms = 0;
+  int32_t wifi_net_id = 0;
+  bool wifi_lost = false;
+  std::chrono::steady_clock::time_point next_wifi_check{};
+  int32_t wifi_bind_error = 0;
   std::atomic<bool> cancelled{false};
   std::atomic<bool> callback_closing{false};
   std::atomic<bool> callback_released{false};
@@ -84,6 +92,7 @@ struct CurlResponse {
 
 std::once_flag g_curl_init_once;
 CURLcode g_curl_init_result = CURLE_OK;
+std::atomic<int64_t> g_next_request_id{1};
 std::mutex g_multipart_mutex;
 std::map<int64_t, std::shared_ptr<MultipartUploadTask>> g_multipart_requests;
 
@@ -842,6 +851,8 @@ void ReleaseMultipartEventHandler(const std::shared_ptr<MultipartUploadTask>& ta
   }
 }
 
+bool IsDefaultWifi(int32_t net_id);
+
 int CurlMultipartProgressCallback(
     void* client_data,
     curl_off_t download_total,
@@ -856,8 +867,18 @@ int CurlMultipartProgressCallback(
     return 0;
   }
 
-  if (task->cancelled.load()) {
+  if (task->cancelled.load() || task->wifi_lost) {
     return 1;
+  }
+  if (task->wifi_net_id > 0) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= task->next_wifi_check) {
+      task->next_wifi_check = now + std::chrono::seconds(1);
+      if (!IsDefaultWifi(task->wifi_net_id)) {
+        task->wifi_lost = true;
+        return 1;
+      }
+    }
   }
 
   const int64_t bytes_sent = static_cast<int64_t>(upload_now);
@@ -872,6 +893,113 @@ int CurlMultipartProgressCallback(
     return 1;
   }
   return task->cancelled.load() ? 1 : 0;
+}
+
+bool IsDefaultWifi(int32_t net_id) {
+  NetConn_NetHandle network{};
+  NetConn_NetCapabilities capabilities{};
+  if (OH_NetConn_GetDefaultNet(&network) != 0 || network.netId != net_id ||
+      OH_NetConn_GetNetCapabilities(&network, &capabilities) != 0) {
+    return false;
+  }
+  const auto* bearers = capabilities.bearerTypes;
+  const auto* end = bearers + std::clamp<int32_t>(capabilities.bearerTypesSize, 0, NETCONN_MAX_BEARER_TYPE_SIZE);
+  const auto* caps = capabilities.netCaps;
+  const auto* caps_end = caps + std::clamp<int32_t>(capabilities.netCapsSize, 0, NETCONN_MAX_CAP_SIZE);
+  if (std::find(bearers, end, NETCONN_BEARER_WIFI) == end ||
+      std::find(bearers, end, NETCONN_BEARER_CELLULAR) != end ||
+      std::find(bearers, end, NETCONN_BEARER_VPN) != end ||
+      std::find(caps, caps_end, NETCONN_NET_CAPABILITY_NOT_VPN) == caps_end) {
+    return false;
+  }
+
+  // The system default handle excludes VPNs, even when an app uses one.
+  NetConn_NetHandleList networks{};
+  if (OH_NetConn_GetAllNets(&networks) != 0 || networks.netHandleListSize > NETCONN_MAX_NET_SIZE) {
+    return false;
+  }
+  bool default_is_connected = false;
+  for (int32_t index = 0; index < networks.netHandleListSize; ++index) {
+    auto& connected = networks.netHandles[index];
+    if (connected.netId == net_id) {
+      default_is_connected = true;
+      continue;
+    }
+    if (OH_NetConn_GetNetCapabilities(&connected, &capabilities) != 0) {
+      return false;
+    }
+    const auto* connected_end = bearers +
+        std::clamp<int32_t>(capabilities.bearerTypesSize, 0, NETCONN_MAX_BEARER_TYPE_SIZE);
+    if (std::find(bearers, connected_end, NETCONN_BEARER_VPN) != connected_end) {
+      return false;
+    }
+  }
+  return default_is_connected;
+}
+
+int BindWifiSocket(void* data, curl_socket_t fd, curlsocktype purpose) {
+  auto* task = static_cast<MultipartUploadTask*>(data);
+  if (purpose != CURLSOCKTYPE_IPCXN || task->cancelled.load() || task->wifi_lost) {
+    return CURL_SOCKOPT_ERROR;
+  }
+  if (!IsDefaultWifi(task->wifi_net_id)) {
+    task->wifi_lost = true;
+    return CURL_SOCKOPT_ERROR;
+  }
+  NetConn_NetHandle network{task->wifi_net_id};
+  task->wifi_bind_error = OH_NetConn_BindSocket(fd, &network);
+  return task->wifi_bind_error == 0 ? CURL_SOCKOPT_OK : CURL_SOCKOPT_ERROR;
+}
+
+// Do not let a redirect or proxy fall back to DNS on the system default route.
+int RejectDefaultResolver(void*, void*, void*) {
+  return 1;
+}
+
+bool ResolveWifiHost(const MultipartUploadTask& task, curl_slist** resolve) {
+  std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(curl_url(), &curl_url_cleanup);
+  char* raw_host = nullptr;
+  if (!url || curl_url_set(url.get(), CURLUPART_URL, task.url.c_str(), 0) != CURLUE_OK ||
+      curl_url_get(url.get(), CURLUPART_HOST, &raw_host, 0) != CURLUE_OK) {
+    return false;
+  }
+  std::unique_ptr<char, decltype(&curl_free)> host(raw_host, &curl_free);
+  in_addr ipv4{};
+  if (raw_host[0] == '[') {
+    return true;
+  }
+  char* raw_port = nullptr;
+  if (curl_url_get(url.get(), CURLUPART_PORT, &raw_port, CURLU_DEFAULT_PORT) != CURLUE_OK) {
+    return false;
+  }
+  std::unique_ptr<char, decltype(&curl_free)> port(raw_port, &curl_free);
+  std::string entry = std::string(raw_host) + ":" + raw_port + ":";
+  if (inet_pton(AF_INET, raw_host, &ipv4) == 1) {
+    entry += raw_host;
+    return (*resolve = curl_slist_append(nullptr, entry.c_str())) != nullptr;
+  }
+  addrinfo hints{};
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* raw_addresses = nullptr;
+  if (OH_NetConn_GetAddrInfo(raw_host, raw_port, &hints, &raw_addresses, task.wifi_net_id) != 0) {
+    return false;
+  }
+  std::unique_ptr<addrinfo, decltype(&OH_NetConn_FreeDnsResult)>
+      addresses(raw_addresses, &OH_NetConn_FreeDnsResult);
+  const size_t prefix_size = entry.size();
+  for (auto* address = addresses.get(); address != nullptr; address = address->ai_next) {
+    char numeric[NI_MAXHOST]{};
+    const bool ipv6 = address->ai_family == AF_INET6;
+    if (address->ai_addr != nullptr &&
+        getnameinfo(address->ai_addr, address->ai_addrlen, numeric, sizeof(numeric),
+                    nullptr, 0, NI_NUMERICHOST) == 0) {
+      if (entry.size() != prefix_size) {
+        entry += ',';
+      }
+      entry += ipv6 ? "[" + std::string(numeric) + "]" : numeric;
+    }
+  }
+  return entry.size() != prefix_size && (*resolve = curl_slist_append(nullptr, entry.c_str())) != nullptr;
 }
 
 void PerformCurlMultipartRequest(const std::shared_ptr<MultipartUploadTask>& task) {
@@ -1069,19 +1197,58 @@ void PerformCurlMultipartRequest(const std::shared_ptr<MultipartUploadTask>& tas
     curl_easy_setopt(handle.get(), CURLOPT_CUSTOMREQUEST, method.c_str());
   }
 
+  std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> resolve(nullptr, &curl_slist_free_all);
+  if (task->wifi_net_id > 0) {
+    if (!IsDefaultWifi(task->wifi_net_id)) {
+      fail_request("UPLOAD_WIFI_LOST", "The selected Wi-Fi is no longer the default network.");
+      return;
+    }
+    curl_slist* raw_resolve = nullptr;
+    if (!ResolveWifiHost(*task, &raw_resolve)) {
+      const bool wifi_available = IsDefaultWifi(task->wifi_net_id);
+      fail_request(wifi_available ? "UPLOAD_DNS_FAILED" : "UPLOAD_WIFI_LOST",
+                   "Could not resolve the upload host on the selected Wi-Fi.");
+      return;
+    }
+    resolve.reset(raw_resolve);
+    // This libcurl cannot key CURLOPT_RESOLVE by an IPv6 literal. A direct
+    // literal needs no DNS; a proxy or redirect could introduce another host.
+    const bool resolver_configured = resolve ?
+        curl_easy_setopt(handle.get(), CURLOPT_RESOLVE, resolve.get()) == CURLE_OK &&
+        curl_easy_setopt(handle.get(), CURLOPT_RESOLVER_START_FUNCTION, RejectDefaultResolver) == CURLE_OK :
+        curl_easy_setopt(handle.get(), CURLOPT_PROXY, "") == CURLE_OK &&
+        curl_easy_setopt(handle.get(), CURLOPT_FOLLOWLOCATION, 0L) == CURLE_OK;
+    if (!resolver_configured || curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS_STR, "http,https") != CURLE_OK ||
+        curl_easy_setopt(handle.get(), CURLOPT_REDIR_PROTOCOLS_STR, "http,https") != CURLE_OK ||
+        curl_easy_setopt(handle.get(), CURLOPT_SOCKOPTFUNCTION, BindWifiSocket) != CURLE_OK ||
+        curl_easy_setopt(handle.get(), CURLOPT_SOCKOPTDATA, task.get()) != CURLE_OK) {
+      fail_request("UPLOAD_WIFI_CONFIG_FAILED", "Could not configure Wi-Fi routing for the upload.");
+      return;
+    }
+  }
+
   const CURLcode perform_result = curl_easy_perform(handle.get());
+  curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &response.status_code);
+  handle.reset();  // Close the old connection before notifying the worker.
   if (perform_result != CURLE_OK) {
-    if (perform_result == CURLE_ABORTED_BY_CALLBACK && task->cancelled.load()) {
+    if (task->cancelled.load()) {
       fail_request("UPLOAD_CANCELED", "Multipart upload was canceled.");
       return;
     }
-
+    if (task->wifi_net_id > 0 && (task->wifi_lost || !IsDefaultWifi(task->wifi_net_id))) {
+      fail_request("UPLOAD_WIFI_LOST", "The selected Wi-Fi is no longer the default network.");
+      return;
+    }
+    if (task->wifi_bind_error != 0) {
+      fail_request("UPLOAD_WIFI_BIND_FAILED", "Could not bind the socket to Wi-Fi (error " +
+                   std::to_string(task->wifi_bind_error) + ").");
+      return;
+    }
     std::string message = error_buffer[0] != '\0' ? error_buffer : curl_easy_strerror(perform_result);
     fail_request("UPLOAD_CURL_ERROR", message);
     return;
   }
 
-  curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &response.status_code);
   QueueMultipartEvent(
       task.get(),
       MakeSuccessEvent(
@@ -1130,15 +1297,11 @@ napi_value SendMultipartRequestAsync(napi_env env, napi_callback_info info) {
   task->key_password = GetNamedStringProperty(env, args[0], "keyPassword");
   task->connect_timeout_ms = GetNamedInt32Property(env, args[0], "connectTimeoutMs");
   task->read_timeout_ms = GetNamedInt32Property(env, args[0], "readTimeoutMs");
-  if (task->method.empty() || task->url.empty() || task->file_paths_json.empty()) {
+  napi_value wifi_net_id = nullptr;
+  if (!GetNamedProperty(env, args[0], "wifiNetId", &wifi_net_id) ||
+      !GetInt32Value(env, wifi_net_id, &task->wifi_net_id) || task->wifi_net_id < 0 ||
+      task->request_id <= 0 || task->method.empty() || task->url.empty() || task->file_paths_json.empty()) {
     return MakeInt32(env, kDispatchInvalidArgument);
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(g_multipart_mutex);
-    if (g_multipart_requests.find(task->request_id) != g_multipart_requests.end()) {
-      return MakeInt32(env, kDispatchDuplicateRequest);
-    }
   }
 
   napi_value resource_name;
@@ -1166,7 +1329,10 @@ napi_value SendMultipartRequestAsync(napi_env env, napi_callback_info info) {
 
   {
     std::lock_guard<std::mutex> lock(g_multipart_mutex);
-    g_multipart_requests[task->request_id] = task;
+    if (!g_multipart_requests.emplace(task->request_id, task).second) {
+      ReleaseMultipartEventHandler(task);
+      return MakeInt32(env, kDispatchDuplicateRequest);
+    }
   }
 
   try {
@@ -1184,6 +1350,12 @@ napi_value SendMultipartRequestAsync(napi_env env, napi_callback_info info) {
   }
 }
 
+napi_value AllocateMultipartRequestId(napi_env env, napi_callback_info) {
+  napi_value value = nullptr;
+  napi_create_int64(env, g_next_request_id.fetch_add(1), &value);
+  return value;
+}
+
 napi_value CancelMultipartRequest(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value args[1];
@@ -1199,8 +1371,25 @@ napi_value CancelMultipartRequest(napi_env env, napi_callback_info info) {
   return MakeInt32(env, CancelMultipartRequestInternal(request_id) ? kDispatchOk : kDispatchRequestMissing);
 }
 
+napi_value IsMultipartRequestActive(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  int64_t request_id = 0;
+  bool active = false;
+  if (argc == 1 && GetInt64Value(env, args[0], &request_id)) {
+    std::lock_guard<std::mutex> lock(g_multipart_mutex);
+    active = g_multipart_requests.find(request_id) != g_multipart_requests.end();
+  }
+  napi_value value = nullptr;
+  napi_get_boolean(env, active, &value);
+  return value;
+}
+
 static napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor descriptors[] = {
+    {"allocateMultipartRequestId", nullptr, AllocateMultipartRequestId, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"isMultipartRequestActive", nullptr, IsMultipartRequestActive, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"libraryVersion", nullptr, LibraryVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sendMultipartRequestAsync", nullptr, SendMultipartRequestAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"cancelMultipartRequest", nullptr, CancelMultipartRequest, nullptr, nullptr, nullptr, napi_default, nullptr},
