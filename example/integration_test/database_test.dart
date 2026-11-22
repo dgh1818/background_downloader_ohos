@@ -3,12 +3,13 @@ import 'dart:io';
 import 'package:background_downloader/background_downloader.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
-import 'package:background_downloader/src/localstore/localstore.dart';
+import 'test_utils.dart';
 
 const def = 'default';
-const workingUrl = 'https://google.com';
+final workingUrl = urlWithoutContentLength;
 const defaultFilename = 'google.html';
 const tasksPath = LocalStorePersistentStorage.taskRecordsPath;
 final task = DownloadTask(url: workingUrl, filename: defaultFilename);
@@ -21,10 +22,14 @@ final db = LocalStorePersistentStorage();
 final database = Database(db);
 
 Future<void> deleteAllTaskDataFromFileSystem() async {
-  final docDirTasksDir =
-      path.join((await getApplicationDocumentsDirectory()).path, tasksPath);
-  final supportDirTasksDir =
-      path.join((await getApplicationSupportDirectory()).path, tasksPath);
+  final docDirTasksDir = path.join(
+    (await getApplicationDocumentsDirectory()).path,
+    tasksPath,
+  );
+  final supportDirTasksDir = path.join(
+    (await getApplicationSupportDirectory()).path,
+    tasksPath,
+  );
   try {
     await Directory(docDirTasksDir).delete(recursive: true);
   } catch (e) {
@@ -39,17 +44,25 @@ Future<void> deleteAllTaskDataFromFileSystem() async {
 
 void main() {
   setUp(() async {
+    Logger.root.level = Level.ALL;
+    Logger.root.onRecord.listen((LogRecord rec) {
+      debugPrint(
+        '${rec.loggerName}>${rec.level.name}: ${rec.time}: ${rec.message}',
+      );
+    });
     WidgetsFlutterBinding.ensureInitialized();
     await deleteAllTaskDataFromFileSystem();
-    Localstore.instance.clearCache();
+    await db.clearCache();
   });
 
   tearDown(() async {
     await deleteAllTaskDataFromFileSystem();
-    Localstore.instance.clearCache();
+    await db.clearCache();
   });
 
-  testWidgets('updateRecord', (tester) async {
+  testWidgets('updateRecord', timeout: const Timeout(Duration(minutes: 2)), (
+    tester,
+  ) async {
     await database.updateRecord(record);
     final records = await db.retrieveAll(tasksPath);
     expect(records.values.length, equals(1));
@@ -67,7 +80,9 @@ void main() {
     expect(File(path.join(docDir.path, filePath)).existsSync(), isTrue);
   });
 
-  testWidgets('allRecords', (widgetTester) async {
+  testWidgets('allRecords', timeout: const Timeout(Duration(minutes: 2)), (
+    widgetTester,
+  ) async {
     await database.updateRecord(record);
     await database.updateRecord(record2);
     final result = await database.allRecords();
@@ -90,7 +105,9 @@ void main() {
     expect(result3.first, equals(record3));
   });
 
-  testWidgets('recordForId', (widgetTester) async {
+  testWidgets('recordForId', timeout: const Timeout(Duration(minutes: 2)), (
+    widgetTester,
+  ) async {
     await database.updateRecord(record);
     await database.updateRecord(record2);
     final r = await database.recordForId(record.taskId);
@@ -102,7 +119,9 @@ void main() {
     expect(r3, isNull);
   });
 
-  testWidgets('deleteRecords', (widgetTester) async {
+  testWidgets('deleteRecords', timeout: const Timeout(Duration(minutes: 2)), (
+    widgetTester,
+  ) async {
     await database.updateRecord(record);
     await database.updateRecord(record2);
     final r = await database.recordForId(record.taskId);
@@ -119,41 +138,140 @@ void main() {
     expect(r4, isNull);
   });
 
-  testWidgets('deleteRecordsWithIds', (widgetTester) async {
-    await database.updateRecord(record);
-    await database.updateRecord(record2);
-    await database.deleteRecordWithId(record.taskId);
-    final r = await database.recordForId(record.taskId);
-    expect(r, isNull);
-    final r2 = await database.recordForId(record2.taskId);
-    expect(r2, equals(record2));
+  testWidgets(
+    'deleteRecordsWithIds',
+    timeout: const Timeout(Duration(minutes: 2)),
+    (widgetTester) async {
+      await database.updateRecord(record);
+      await database.updateRecord(record2);
+      await database.deleteRecordWithId(record.taskId);
+      final r = await database.recordForId(record.taskId);
+      expect(r, isNull);
+      final r2 = await database.recordForId(record2.taskId);
+      expect(r2, equals(record2));
+    },
+  );
+
+  test(
+    'rescheduleMissingTasks',
+    timeout: const Timeout(Duration(minutes: 2)),
+    () async {
+      expect(await FileDownloader().allTasks(), isEmpty);
+      // without task tracking activated, throws assertionError
+      expect(
+        () async => await FileDownloader().rescheduleKilledTasks(),
+        throwsAssertionError,
+      );
+      await FileDownloader().trackTasks();
+      // test empty
+      final result = await FileDownloader().rescheduleKilledTasks();
+      expect(result.$1, isEmpty);
+      expect(result.$2, isEmpty);
+      // add a record to the database that is not enqueued
+      await FileDownloader().database.updateRecord(record);
+      final result2 = await FileDownloader().rescheduleKilledTasks();
+      expect(result2.$1.length, equals(1));
+      expect(result2.$2, isEmpty);
+      expect(result2.$1.first.taskId, equals(task.taskId));
+      final allTasks = await FileDownloader().allTasks();
+      expect(allTasks.first.taskId, equals(task.taskId));
+      await Future.delayed(const Duration(seconds: 2));
+      expect(await FileDownloader().allTasks(), isEmpty);
+      // add a record to the database that is also enqueued
+      expect(await FileDownloader().enqueue(task2), isTrue);
+      expect(await FileDownloader().database.allRecords(), isNotEmpty);
+      final result3 = await FileDownloader().rescheduleKilledTasks();
+      expect(result3.$1, isEmpty);
+      expect(result3.$2, isEmpty);
+    },
+  );
+
+  testWidgets('cleanUp', timeout: const Timeout(Duration(minutes: 2)), (
+    widgetTester,
+  ) async {
+    // defaults
+    database.cleanUp();
+    // we need to access private vars to verify, but since we can't, we verify behavior
+    // add many records (more than 500)
+    for (int i = 0; i < 600; i++) {
+      final t = DownloadTask(
+        url: 'url',
+        filename: 'f$i',
+        taskId: 'id$i',
+        creationTime: DateTime.now(),
+      );
+      final r = TaskRecord(t, TaskStatus.running, 0.5, 1000);
+      await database.updateRecord(r);
+    }
+    expect(
+      (await database.allRecords()).length,
+      greaterThan(598),
+    ); // likely 599
+    await Future.delayed(const Duration(seconds: 1));
+    // force cleanup
+    database.cleanUp(); // should not trigger a cleanup
+    await Future.delayed(const Duration(seconds: 25));
+    expect((await database.allRecords()).length, 500);
+
+    // Attempt with small numbers for test speed
+    final now = DateTime.now();
+    await database.deleteAllRecords();
+    for (int i = 0; i < 10; i++) {
+      final t = DownloadTask(
+        url: 'url',
+        filename: 'f$i',
+        taskId: 'id$i',
+        creationTime: now.subtract(Duration(days: i)),
+      );
+      final r = TaskRecord(t, TaskStatus.running, 0.5, 1000);
+      await database.updateRecord(r);
+    }
+    // Now we have 10 records, ages 0 to 9 days.
+    // Clean up older than 5 days.
+    database.cleanUp(maxAge: const Duration(days: 5), maxRecordCount: 100);
+    // records 5, 6, 7, 8, 9 days old should be removed (5 records)
+    await Future.delayed(const Duration(seconds: 2));
+    final records = await database.allRecords();
+    expect(records.length, equals(5));
+    final oldestRecordAge = records
+        .map((r) => now.difference(r.task.creationTime))
+        .reduce((a, b) => a > b ? a : b);
+    expect(oldestRecordAge.inDays, lessThanOrEqualTo(5));
+
+    // Clean up by count
+    database.cleanUp(maxRecordCount: 3);
+    // should remove 3 oldest records
+    await Future.delayed(const Duration(seconds: 2));
+    final records2 = await database.allRecords();
+    expect(records2.length, equals(3));
+    final oldestRecordAge2 = records2
+        .map((r) => now.difference(r.task.creationTime))
+        .reduce((a, b) => a > b ? a : b);
+    expect(oldestRecordAge2.inDays, lessThanOrEqualTo(3));
+    await database.deleteAllRecords();
   });
 
-  test('rescheduleMissingTasks', () async {
-    expect(await FileDownloader().allTasks(), isEmpty);
-    // without task tracking activated, throws assertionError
-    expect(() async => await FileDownloader().rescheduleKilledTasks(),
-        throwsAssertionError);
-    await FileDownloader().trackTasks();
-    // test empty
-    final result = await FileDownloader().rescheduleKilledTasks();
-    expect(result.$1, isEmpty);
-    expect(result.$2, isEmpty);
-    // add a record to the database that is not enqueued
-    await FileDownloader().database.updateRecord(record);
-    final result2 = await FileDownloader().rescheduleKilledTasks();
-    expect(result2.$1.length, equals(1));
-    expect(result2.$2, isEmpty);
-    expect(result2.$1.first.taskId, equals(task.taskId));
-    final allTasks = await FileDownloader().allTasks();
-    expect(allTasks.first.taskId, equals(task.taskId));
-    await Future.delayed(const Duration(seconds: 2));
-    expect(await FileDownloader().allTasks(), isEmpty);
-    // add a record to the database that is also enqueued
-    expect(await FileDownloader().enqueue(task2), isTrue);
-    expect(await FileDownloader().database.allRecords(), isNotEmpty);
-    final result3 = await FileDownloader().rescheduleKilledTasks();
-    expect(result3.$1, isEmpty);
-    expect(result3.$2, isEmpty);
+  testWidgets('autoClean', timeout: const Timeout(Duration(minutes: 2)), (
+    widgetTester,
+  ) async {
+    await database.deleteAllRecords();
+    database.cleanUp(autoClean: true, maxRecordCount: 5);
+    // update 100 times
+    for (int i = 0; i < 110; i++) {
+      final t = DownloadTask(
+        url: 'url',
+        filename: 'f$i',
+        taskId: 'id$i',
+        creationTime: DateTime.now(),
+      );
+      final r = TaskRecord(t, TaskStatus.running, 0.5, 1000);
+      await database.updateRecord(r);
+    }
+    // Triggered just before the 100th insertion. Should delete 99-5=94.
+    await Future.delayed(const Duration(seconds: 30)); // Give it plenty of time
+    // Meanwhile we kept adding, so we end up with 110 - 94 = 16
+    final records = await database.allRecords();
+    expect(records.length, equals(16)); // 5 kept
+    await database.deleteAllRecords();
   });
 }

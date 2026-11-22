@@ -23,6 +23,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var keyConfigProxyPort = "com.bbflight.background_downloader.config.proxyPort"
     public static var keyConfigCheckAvailableSpace = "com.bbflight.background_downloader.config.checkAvailableSpace"
     public static var keyConfigExcludeFromCloudBackup = "com.bbflight.background_downloader.config.excludeFromCloudBackup"
+    public static var keyConfigSkipExistingFiles = "com.bbflight.background_downloader.config.skipExistingFiles"
     public static var keyRequireWiFi = "com.bbflight.background_downloader.requireWiFi"
     public static var forceFailPostOnBackgroundChannel = false
     
@@ -30,6 +31,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                                         lastProgressValue: Double,
                                         lastTotalBytesDone: Int64,
                                         lastNetworkSpeed: Double)]() // upadtetime, progress %, bytes, speed
+    static var initialResponseDataProcessed = Set<String>() // by taskId
     static var uploaderForUrlSessionTaskIdentifier = [Int:Uploader]() // maps from UrlSessionTask TaskIdentifier
     static var haveregisteredNotificationCategories = false
     static var requireWiFi = RequireWiFi.asSetByTask // global setting
@@ -145,6 +147,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 methodConfigHoldingQueue(call: call, result: result)
             case "configExcludeFromCloudBackup":
                 storeInUserDefaults(key: BDPlugin.keyConfigExcludeFromCloudBackup, value: call.arguments, result: result)
+            case "configSkipExistingFiles":
+                storeInUserDefaults(key: BDPlugin.keyConfigSkipExistingFiles, value: call.arguments as? Int, result: result)
             case "platformVersion":
                 result(UIDevice.current.systemVersion)
             case "forceFailPostOnBackgroundChannel":
@@ -250,6 +254,27 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             os_log("Could not decode %@ to Task", log: log, taskJsonString)
             return false
         }
+        // Check if the file should be skipped
+        if !isResume {
+            let skipThreshold = UserDefaults.standard.object(forKey: BDPlugin.keyConfigSkipExistingFiles) as? Int ?? -1
+            if skipThreshold != -1 {
+                let filePath = getFilePath(for: task)
+                if let path = filePath, FileManager.default.fileExists(atPath: path) {
+                    do {
+                        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+                        if let fileSize = attributes[.size] as? Int64 {
+                            if fileSize > skipThreshold * 1024 * 1024 {
+                                processStatusUpdate(task: task, status: .complete, responseStatusCode: 304)
+                                return true
+                            }
+                        }
+                    } catch {
+                        // Ignore
+                    }
+                }
+            }
+        }
+
         if notificationConfigJsonString != nil {
             BDPlugin.propertyLock.withLock {
                 BDPlugin.notificationConfigJsonStrings[task.taskId] = notificationConfigJsonString
@@ -478,12 +503,12 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let group = call.arguments as? String
         var tasksAsListOfJsonStrings = [String]()
         await BDPlugin.holdingQueue?.stateLock.lock()
-        if let heldTasksJsonStrings = BDPlugin.holdingQueue?.allTasks(group: group).map({jsonStringFor(task: $0)}).filter({$0 != nil}).map({$0!}) {
+        if let heldTasksJsonStrings = BDPlugin.holdingQueue?.allTasks(group: group).compactMap({jsonStringFor(task: $0)}) {
             tasksAsListOfJsonStrings.append(contentsOf:  heldTasksJsonStrings)
         }
         UrlSessionDelegate.createUrlSession()
         if let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks {
-            tasksAsListOfJsonStrings.append(contentsOf: urlSessionTasks.filter({ $0.state == .running || $0.state == .suspended }).map({ getTaskFrom(urlSessionTask: $0)}).filter({group == nil || $0?.group == group }).map({ jsonStringFor(task: $0!) }).filter({ $0 != nil }).map({$0!}))
+            tasksAsListOfJsonStrings.append(contentsOf: urlSessionTasks.filter({ $0.state == .running || $0.state == .suspended }).compactMap({ getTaskFrom(urlSessionTask: $0)}).filter({group == nil || $0.group == group }).compactMap({ jsonStringFor(task: $0) }))
         }
         await BDPlugin.holdingQueue?.stateLock.unlock()
         os_log("Returning %d unfinished tasks", log: log, type: .debug, tasksAsListOfJsonStrings.count)
@@ -733,10 +758,15 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             else {
                 return
             }
-            filePath = getFilePath(for: task)
+            let unpacked = unpack(packedString: task.filename)
+            if let uri = unpacked.uri {
+                filePath = decodeToFileUrl(uri: uri)?.path
+            } else {
+                filePath = getFilePath(for: task)
+            }
         }
-        if !FileManager.default.fileExists(atPath: filePath!) {
-            os_log("File does not exist: %@", log: log, type: .info, filePath!)
+        if filePath == nil || !FileManager.default.fileExists(atPath: filePath!) {
+            os_log("File does not exist: %@", log: log, type: .info, filePath ?? "nil")
             return
         }
         let mimeType = args[2] as? String
@@ -972,16 +1002,25 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 if notificationType == NotificationType.complete.rawValue {
                     guard let notificationConfigString = userInfo["notificationConfig"] as? String,
                           let notificationConfigData = notificationConfigString.data(using: .utf8),
-                          let notificationConfig = try? JSONDecoder().decode(NotificationConfig.self, from: notificationConfigData),
-                          let filePath = getFilePath(for: task)
+                          let notificationConfig = try? JSONDecoder().decode(NotificationConfig.self, from: notificationConfigData)
                     else {
-                        os_log("Could not extract filePath for notification tap on .complete", log: log, type: .info)
+                        os_log("Could not extract notification config for notification tap on .complete", log: log, type: .info)
                         return
                     }
                     if notificationConfig.tapOpensFile {
-                        if !doOpenFile(filePath: filePath, mimeType: nil)
-                        {
-                            os_log("Failed to open file on notification tap", log: log, type: .info)
+                        let unpacked = unpack(packedString: task.filename)
+                        var filePath: String? = nil
+                        if let uri = unpacked.uri {
+                            filePath = decodeToFileUrl(uri: uri)?.path
+                        } else {
+                            filePath = getFilePath(for: task)
+                        }
+                        if let filePath = filePath {
+                            if !doOpenFile(filePath: filePath, mimeType: nil) {
+                                os_log("Failed to open file on notification tap", log: log, type: .info)
+                            }
+                        } else {
+                            os_log("Could not extract filePath for notification tap on .complete", log: log, type: .info)
                         }
                     }
                 }

@@ -1,12 +1,13 @@
 name: background_downloader
 description: A multi-platform background file downloader and uploader. Define the task, enqueue and monitor progress
 
-version: 9.2.3
+version: 9.5.6
 publish_to: none
+repository: https://github.com/781flyingdutchman/background_downloader
 
 environment:
-  sdk: ^3.5.0
-  flutter:  '>=3.24.0'
+  sdk: ^3.7.0
+  flutter:  '>=3.29.0'
 
 dependencies:
   flutter:
@@ -16,15 +17,23 @@ dependencies:
   path_provider: ^2.0.2
   path: ^1.8.1
   async: ^2.6.0
-  mime: ^1.0.4
+  mime: ^2.0.0
   collection: ^1.15.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: '>4.0.0 <6.0.0'
+  flutter_lints: '>4.0.0 <7.0.0'
   mockito: ^5.0.17
   build_runner: ^2.4.13
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  windows:
+
 
 flutter:
   plugin:
@@ -32,7 +41,10 @@ flutter:
       android:
         package: com.bbflight.background_downloader
         pluginClass: BDPlugin
-      ohos:
-        pluginClass: BDPlugin
       ios:
         pluginClass: BackgroundDownloaderPlugin
+      ohos:
+        pluginClass: BDPlugin
+
+funding:
+  - https://github.com/sponsors/781flyingdutchman

@@ -36,7 +36,9 @@ final class CollectionRef implements CollectionRefImpl {
   ]) {
     final key = _buildPath(parent?.path, id, delegate?.id);
     final collectionRef = _cache.putIfAbsent(
-        key, () => CollectionRef._(id, parent, delegate, conditions));
+      key,
+      () => CollectionRef._(id, parent, delegate, conditions),
+    );
     collectionRef._conditions = conditions;
     return collectionRef;
   }
@@ -61,17 +63,13 @@ final class CollectionRef implements CollectionRefImpl {
   @override
   DocumentRef doc([String? id]) {
     id ??= int.parse(
-            '${Random().nextInt(1000000000)}${Random().nextInt(1000000000)}')
-        .toRadixString(35)
-        .substring(0, 9);
+      '${Random().nextInt(1000000000)}${Random().nextInt(1000000000)}',
+    ).toRadixString(35).substring(0, 9);
     return DocumentRef(id, this);
   }
 
   @override
-  CollectionRef where(
-    field, {
-    isEqualTo,
-  }) {
+  CollectionRef where(field, {isEqualTo}) {
     final conditions = <List>[];
     void addCondition(dynamic field, String operator, dynamic value) {
       List<dynamic> condition;
