@@ -5,7 +5,6 @@ import { ArkTSUtils, MessageEvents, worker } from "@kit.ArkTS";
 //import { UpdateNotificationWorker } from "./UpdateNotificationWorker";
 import { Task, TaskStatus } from "./Models";
 import { notificationManager } from '@kit.NotificationKit';
-import { hash } from '@kit.CoreFileKit';
 import BDPlugin from "./BDPlugin";
 import { BusinessError } from '@kit.BasicServicesKit';
 
@@ -120,6 +119,9 @@ export class UpdateNotificationSendableMessage implements UpdateNotificationWork
   public messageId?: number;
 }
 
+const ACTIVE_LABEL_PREFIX = 'background_downloader:active:';
+const RESULT_LABEL_PREFIX = 'background_downloader:result:';
+
 export class NotificationService {
   private static updateNotificationWorker?: worker.ThreadWorker;
   private static pendingMessages: UpdateNotificationSendableMessage[] = [];
@@ -177,22 +179,23 @@ export class NotificationService {
   }
 
   private static async runMessageLoop(): Promise<void> {
-    try {
-      while (true) {
-        let message: UpdateNotificationSendableMessage | undefined;
-        await NotificationService.withLock(() => {
-          message = NotificationService.pendingMessages.shift();
-        });
+    while (true) {
+      let message: UpdateNotificationSendableMessage | undefined;
+      await NotificationService.withLock(() => {
+        message = NotificationService.pendingMessages.shift();
         if (message === undefined) {
-          break;
+          NotificationService.processingPromise = undefined;
         }
-        await NotificationService.sendMessageToWorker(message);
+      });
+      if (message === undefined) {
+        return;
       }
-    } catch (e) {
-      const err = e as BusinessError;
-      console.error(BDPlugin.TAG, `NotificationService.runMessageLoop: error=${err.code} ${err.message}`);
-    } finally {
-      NotificationService.processingPromise = undefined;
+      try {
+        await NotificationService.sendMessageToWorker(message);
+      } catch (e) {
+        const err = e as BusinessError;
+        console.error(BDPlugin.TAG, `NotificationService.runMessageLoop: error=${err.code} ${err.message}`);
+      }
     }
   }
 
@@ -262,61 +265,93 @@ export class NotificationService {
   }
 
   static async updateNotification(taskWorker: TaskWorker, taskStatus: TaskStatus): Promise<void> {
-    const notificationConfig = taskWorker.notificationConfig;
-    if (notificationConfig === undefined) {
+    const task = taskWorker.task;
+    if (task === undefined || task.taskId.length === 0) {
       return;
     }
-    const notificationType = NotificationService.notificationTypeForTaskStatus(taskStatus);
-    const groupNotificationId = notificationConfig.groupNotificationId;
-    const template = NotificationService.notificationTemplateForType(notificationConfig, notificationType);
-    if (template === undefined) {
-      // if no template, cancel any existing notification for this task
-      await NotificationService.cancelNotification(taskWorker.task?.taskId);
-      return;
-    }
-    console.info(
-      'NotificationService',
-      `updateNotification(taskId=${taskWorker.task?.taskId}, type=${NotificationType[notificationType]}, title=${template.title})`
-    );
+    const config = taskWorker.notificationConfig;
+    const type = NotificationService.notificationTypeForTaskStatus(taskStatus);
+    const transient = type === NotificationType.running || type === NotificationType.paused;
+    const template = config === undefined ? undefined : NotificationService.notificationTemplateForType(config, type);
 
-    const title = template.title ?? "";
-    const body = template.body ?? "";
-    const fileName = taskWorker.task?.filename ?? "";
+    if (!transient || template == null) {
+      await NotificationService.cancelOwnedNotification(task.taskId, true);
+    }
+    if (config === undefined || template == null) {
+      if (!transient) {
+        await NotificationService.cancelOwnedNotification(task.taskId, false);
+      }
+      return;
+    }
     const progress = taskWorker.notificationProgress;
-    console.error('NotificationService', `updateNotification: progress=${progress}`);
-    const id = await NotificationService.notificationIdForTask(taskWorker.task?.taskId);
-
     const progressPct = progress >= 0 && progress <= 1 ? Math.round(progress * 100) : -1;
-    console.error('NotificationService', `updateNotification: progressPct=${progressPct}`);
-    if(taskStatus == TaskStatus.complete || taskStatus == TaskStatus.canceled) {
-      await notificationManager.cancel(id);
-      return;
-    }
+    const title = NotificationService.replaceTokens(template.title, task, progressPct);
+    const body = NotificationService.replaceTokens(template.body, task, progressPct);
     const request: notificationManager.NotificationRequest = {
-      id: id,
-      //groupName: groupNotificationId && groupNotificationId.length > 0 ? groupNotificationId : undefined,
-      groupName:"immich",
+      id: NotificationService.notificationIdForTask(task.taskId),
+      label: NotificationService.notificationLabel(task.taskId, transient),
       content: {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-        normal: {
-          title: `${title}`,
-          text: `${fileName}`,
-          additionalText: progressPct >= 0 ? `${progressPct}%` : `${body}`
-        }
+        normal: { title: title, text: body }
       },
-      template: {
+    };
+    const group = config.groupNotificationId?.trim();
+    if (group) {
+      request.groupName = group;
+    }
+    if (type === NotificationType.running && config.progressBar && progressPct >= 0) {
+      request.template = {
         name: "downloadTemplate",
-        data: {
-          title: `${title}`,
-          fileName: `${fileName}`,
-          progressValue: progressPct >= 0 ? progressPct : 0
+        data: { title: title, fileName: task.filename, progressValue: progressPct }
+      };
+    }
+    try {
+      await notificationManager.publish(request);
+    } catch (error) {
+      console.warn(BDPlugin.TAG, `Could not publish plugin notification: ${error}`);
+    }
+  }
+
+  private static replaceTokens(template: string, task: Task, progressPct: number): string {
+    const values: Record<string, string> = {
+      filename: task.filename,
+      displayname: task.displayName,
+      metadata: task.metaData,
+      progress: progressPct >= 0 ? `${progressPct}%` : '',
+      networkspeed: '-- MB/s',
+      timeremaining: '--:--',
+    };
+    return template.replace(/\{(filename|displayname|metadata|progress|networkspeed|timeremaining)\}/gi,
+      (_match: string, name: string): string => values[name.toLowerCase()]);
+  }
+
+  // Called after task recovery. The caller supplies both persisted and live
+  // task evidence; only plugin-owned progress cards are eligible for pruning.
+  static async reconcileProgressNotifications(
+    protectedTaskIds: Set<string>,
+    tasksJson: string,
+    isTaskActive: (taskId: string) => boolean
+  ): Promise<void> {
+    try {
+      const parsed = JSON.parse(tasksJson) as Record<string, string>;
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return;
+      }
+      const persisted = new Set<string>(Object.keys(parsed));
+      const activeNotifications = await notificationManager.getActiveNotifications();
+      for (const notification of activeNotifications) {
+        const label = notification.label;
+        if (typeof label !== 'string' || !label.startsWith(ACTIVE_LABEL_PREFIX)) {
+          continue;
+        }
+        const taskId = label.substring(ACTIVE_LABEL_PREFIX.length);
+        if (taskId.length > 0 && notification.id === NotificationService.notificationIdForTask(taskId) &&
+          !protectedTaskIds.has(taskId) && !persisted.has(taskId) && !isTaskActive(taskId)) {
+          await NotificationService.cancelOwnedNotification(taskId, true);
         }
       }
-    };
-    try {
-      notificationManager.publish(request);
-    } catch (e) {
-      console.error('NotificationService', `Failed to publish notification for task ${taskWorker.task?.taskId}: ${e}`);
+    } catch (error) {
+      console.warn(BDPlugin.TAG, `Could not reconcile plugin notifications: ${error}`);
     }
   }
 
@@ -360,26 +395,35 @@ export class NotificationService {
     }
   }
 
-  static async cancelNotification(taskId?: string) {
-    if (!taskId) {
-      return;
-    }
-    const id = await NotificationService.notificationIdForTask(taskId);
-    try {
-      notificationManager.cancel(id);
-    } catch (_) {
+  static async cancelNotification(taskId?: string): Promise<void> {
+    if (taskId) {
+      await NotificationService.cancelOwnedNotification(taskId, true);
+      await NotificationService.cancelOwnedNotification(taskId, false);
     }
   }
 
-  private static async notificationIdForTask(taskId?: string): Promise<number> {
-    if (!taskId) {
-      return 0;
+  private static notificationLabel(taskId: string, transient: boolean): string {
+    return (transient ? ACTIVE_LABEL_PREFIX : RESULT_LABEL_PREFIX) + taskId;
+  }
+
+  private static async cancelOwnedNotification(taskId: string, transient: boolean): Promise<void> {
+    try {
+      await notificationManager.cancel(
+        NotificationService.notificationIdForTask(taskId),
+        NotificationService.notificationLabel(taskId, transient)
+      );
+    } catch (error) {
+      if ((error as BusinessError).code !== 1600007) {
+        console.warn(BDPlugin.TAG, `Could not cancel plugin notification: ${error}`);
+      }
     }
-    // simple deterministic hash similar to Java String.hashCode
+  }
+
+  private static notificationIdForTask(taskId: string): number {
     let hashVal = 0;
     for (let i = 0; i < taskId.length; i++) {
       hashVal = ((hashVal << 5) - hashVal + taskId.charCodeAt(i)) | 0;
     }
-    return Math.abs(hashVal);
+    return Math.min(Math.abs(hashVal), 0x7fffffff);
   }
 }

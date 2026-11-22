@@ -608,6 +608,11 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
             const context = BDPlugin.applicationContext!;
             const prefs = preferences.getPreferencesSync(context, { name: "DEFAULT" });
             await BDPlugin.restoreWifiUploads(prefs, context, this.engineBackgroundChannel);
+            await NotificationService.reconcileProgressNotifications(
+              BDPlugin.unfinishedTaskIds(prefs, getTaskMap(prefs)),
+              prefs.getSync(BDPlugin.keyTasksMap, "{}") as string,
+              (taskId: string): boolean => BDPlugin.isTaskActive(taskId)
+            );
           });
         } catch (error) {
           console.warn(BDPlugin.TAG, "Could not restore pending Wi-Fi uploads", error);
