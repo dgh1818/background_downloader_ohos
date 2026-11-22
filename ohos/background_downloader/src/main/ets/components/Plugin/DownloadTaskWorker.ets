@@ -171,8 +171,26 @@ class DownloadTaskWorker extends TaskWorker {
       this.prefs = preferences.getPreferencesSync(this.applicationContext, prefOptions);
     }
 
-    httpRequest = http.createHttp();
     const task = this.task;
+    const context = this.applicationContext;
+    // Check when the holding queue starts the worker, before opening the output or network stream.
+    if (!this.isResume && task.taskType === "DownloadTask" && task.group !== "chunk" &&
+      task.hasFilename() && context !== undefined) {
+      try {
+        const threshold = this.prefs?.getSync(BDPlugin.keyConfigSkipExistingFiles, -1) as number | undefined;
+        if (threshold !== undefined && threshold !== -1) {
+          const stat = fs.statSync(task.filePath(context));
+          if (stat.isFile() && stat.size / (1024 * 1024) > threshold) {
+            this.responseStatusCode = 304;
+            return TaskStatus.complete;
+          }
+        }
+      } catch (_) {
+        // Missing or unreadable targets use the normal download path.
+      }
+    }
+
+    httpRequest = http.createHttp();
 
     return await new Promise<TaskStatus>(async (resolve) => {
       let headerMap = new Map<string, string>();

@@ -142,6 +142,7 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
     "com.bbflight.background_downloader.config.requestTimeout"
   public static readonly keyConfigCheckAvailableSpace =
     "com.bbflight.background_downloader.config.checkAvailableSpace"
+  public static readonly keyConfigSkipExistingFiles = "com.bbflight.background_downloader.config.skipExistingFiles"
   public static readonly keyConfigUseCacheDir = "com.bbflight.background_downloader.config.useCacheDir"
   public static readonly keyConfigUseExternalStorage =
     "com.bbflight.background_downloader.config.useExternalStorage"
@@ -565,6 +566,9 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
       case 'configForegroundFileSize':
         this.methodConfigForegroundFileSize(call, result);
         break;
+      case 'configSkipExistingFiles':
+        await this.methodConfigSkipExistingFiles(call, result);
+        break;
       case 'configHoldingQueue':
         this.methodConfigHoldingQueue(call, result);
         break;
@@ -651,6 +655,22 @@ export default class BDPlugin implements FlutterPlugin, MethodCallHandler, Abili
 
   onDetachedFromAbility() {
 
+  }
+
+  private async methodConfigSkipExistingFiles(call: MethodCall, result: MethodResult): Promise<void> {
+    const threshold = call.args as number | null | undefined;
+    if (threshold != null && (typeof threshold !== "number" || !Number.isSafeInteger(threshold))) {
+      result.error("invalidArgument", "Expected an integer threshold in MiB", null);
+      return;
+    }
+    try {
+      await BDPlugin.prefsLock.lockAsync(() => {
+        this.updateSharedPreferences(BDPlugin.keyConfigSkipExistingFiles, threshold ?? undefined);
+      });
+      result.success(null);
+    } catch (error) {
+      result.error("preferences", "Could not store the existing-file threshold", String(error));
+    }
   }
 
   private methodConfigForegroundFileSize(call: MethodCall, result: MethodResult) {

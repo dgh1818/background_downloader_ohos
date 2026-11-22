@@ -23,6 +23,7 @@ void main() {
         calls.add(call);
         return switch (call.method) {
           'enqueueAll' => [true],
+          'configSkipExistingFiles' => null,
           'popResumeData' || 'popStatusUpdates' || 'popProgressUpdates' => '{}',
           _ => throw MissingPluginException(call.method),
         };
@@ -37,6 +38,21 @@ void main() {
         taskStatusCallback: updates.add,
         taskProgressCallback: updates.add,
       );
+      for (final (value, expected) in <(Object, int)>[
+        (false, -1),
+        (Config.never, -1),
+        (true, 0),
+        (Config.always, 0),
+        (2, 2),
+      ]) {
+        expect(
+          await downloader.configure(
+            globalConfig: (Config.skipExistingFiles, value),
+          ),
+          [(Config.skipExistingFiles, '')],
+        );
+        expect(calls.removeLast().arguments, expected);
+      }
       final task = UploadTask(
         url: 'https://example.invalid/api/assets',
         filename: 'video.mp4',
