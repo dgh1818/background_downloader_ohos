@@ -313,16 +313,18 @@ export class NotificationService {
   }
 
   private static replaceTokens(template: string, task: Task, progressPct: number): string {
-    const values: Record<string, string> = {
-      filename: task.filename,
-      displayname: task.displayName,
-      metadata: task.metaData,
-      progress: progressPct >= 0 ? `${progressPct}%` : '',
-      networkspeed: '-- MB/s',
-      timeremaining: '--:--',
-    };
     return template.replace(/\{(filename|displayname|metadata|progress|networkspeed|timeremaining)\}/gi,
-      (_match: string, name: string): string => values[name.toLowerCase()]);
+      (match: string, name: string): string => {
+        switch (name.toLowerCase()) {
+          case 'filename': return task.filename;
+          case 'displayname': return task.displayName;
+          case 'metadata': return task.metaData;
+          case 'progress': return progressPct >= 0 ? `${progressPct}%` : '';
+          case 'networkspeed': return '-- MB/s';
+          case 'timeremaining': return '--:--';
+          default: return match;
+        }
+      });
   }
 
   // Called after task recovery. The caller supplies both persisted and live
