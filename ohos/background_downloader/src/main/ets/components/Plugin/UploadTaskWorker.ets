@@ -329,6 +329,7 @@ class UploadTaskWorker extends TaskWorker {
       return undefined;
     }
 
+    const useDisplayName = fileFieldNames.includes('sidecarData') && !this.task.fields.has('filename');
     for (let index = 0; index < filenames.length; index += 1) {
       const localFilePath = this.task.filePath(this.applicationContext!, filenames[index]);
       let stat: fs.Stat;
@@ -354,7 +355,9 @@ class UploadTaskWorker extends TaskWorker {
       resolvedFiles.push({
         fileFieldName: fileFieldNames[index].length > 0 ? fileFieldNames[index] : `file${index + 1}`,
         filePath: localFilePath,
-        fileName: this.deriveUploadFileName(localFilePath),
+        fileName: useDisplayName && fileFieldNames[index] === 'assetData' && this.task.displayName.length > 0
+          ? this.task.displayName
+          : this.deriveUploadFileName(localFilePath),
         contentType: mimeTypes[index].length > 0 ? mimeTypes[index] : 'application/octet-stream',
         size: stat.size,
       });
